@@ -114,12 +114,15 @@ export async function parseMetaDataResources(
 ) {
 	const resources: string[] = [];
 	for (const line of Array.isArray(resource) ? resource : [resource]) {
-		const values = line.replace(/ /g, ' ').split(' ');
+		const trimmed = line.trim();
+		const firstSpace = trimmed.search(/\s/);
+		const key = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+		const resourcePath = firstSpace === -1 ? '' : trimmed.slice(firstSpace).trim();
 
-		const text = values[1].startsWith('http')
-			? await fetch(values[1]).then((res) => res.text())
-			: readFileSync(values[1]).toString();
-		resources.push(resourceBuilder(values[0], text));
+		const text = resourcePath.startsWith('http')
+			? await fetch(resourcePath).then((res) => res.text())
+			: readFileSync(resourcePath).toString();
+		resources.push(resourceBuilder(key, text));
 	}
 	return resources.join('\n');
 }

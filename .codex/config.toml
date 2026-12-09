@@ -1,0 +1,12 @@
+# OCS-Agent project-local Codex MCP configuration
+# Explicit Node 24.16.0 path avoids conflict with bundled older Node runtimes.
+
+[mcp_servers.ocs-agent]
+command = "C:\\Tools\\nodejs\\node.exe"
+args = ["D:\\Projects-1\\Online Course Script\\packages\\mcp-host\\dist\\index.js"]
+startup_timeout_sec = 30
+tool_timeout_sec = 240
+
+[mcp_servers.ocs-agent.env]
+OCS_AGENT_PORT = "18432"
+PLAYWRIGHT_BROWSERS_PATH = "D:\\Projects-1\\Online Course Script\\.runtime\\browsers"

@@ -6,7 +6,8 @@ import {
 	AnswererWrapper,
 	SearchInformation,
 	WorkContext,
-	$
+	$,
+	request
 } from '@ocsjs/core';
 import { $ui, $message, MessageElement, Script, h, CommonEventEmitter, cors, $elements } from 'easy-us';
 import { CommonEvents, CommonProject } from '../projects/common';
@@ -32,6 +33,206 @@ export {
 };
 export type { ImageSuggestionResult };
 // extractTextWithImages / ExtractTextOptions 已在下方直接 export
+
+export const OCS_AGENT_VIRTUAL_WRAPPER_NAME = '__OCS_AGENT_VIRTUAL__';
+
+export function isAgentAnswerEnabled(): boolean {
+	return Boolean(CommonProject.scripts.settings.cfg.agentEnabled);
+}
+
+function hasValidSearchAnswer(searchInfos: SearchInformation[]): boolean {
+	return searchInfos.some((info) => info.results.some((res) => Boolean(res.answer && res.answer.trim())));
+}
+
+function getCurrentPageMeta(): { page_url: string; page_title: string } {
+	return {
+		page_url: typeof location !== 'undefined' ? location.href : '',
+		page_title: typeof document !== 'undefined' ? document.title : ''
+	};
+}
+
+/**
+ * 通过本地异步 HTTP Bridge 向宿主 AI Agent 提问并短轮询取回答案。
+ * 采用 POST /api/tasks + 每 2 秒 GET /api/tasks/:id，避免 Chrome MV3 扩展 30 秒休眠丢回调。
+ */
+export async function requestAgentAnswer(
+	env: Record<string, any>,
+	pageInfo?: { page_url?: string; page_title?: string }
+): Promise<SearchInformation[]> {
+	const rawUrl = String(CommonProject.scripts.settings.cfg.agentUrl || 'http://127.0.0.1:18432').trim();
+	const baseUrl = (rawUrl || 'http://127.0.0.1:18432').replace(/\/+$/, '');
+	const requestType: 'GM_xmlhttpRequest' | 'fetch' =
+		typeof GM_xmlhttpRequest !== 'undefined' ? 'GM_xmlhttpRequest' : 'fetch';
+
+	const requestWithTimeout = async (
+		url: string,
+		opts: { method: 'get' | 'post'; headers?: Record<string, string>; data?: Record<string, any> }
+	): Promise<{ status: number; responseText: string }> => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([
+				request(url, {
+					type: requestType,
+					method: opts.method,
+					responseType: 'text',
+					headers: opts.headers,
+					data: opts.data,
+					anyStatus: true
+				}) as unknown as Promise<{ status: number; responseText: string }>,
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => reject(new Error('Agent Bridge 请求超时')), 15000);
+				})
+			]);
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+			}
+		}
+	};
+
+	let taskId = '';
+	try {
+		const payload: Record<string, any> = {
+			title: env.title,
+			options: env.options ?? '',
+			type: env.type ?? 'unknown',
+			images: Array.isArray(env.images) ? env.images : [],
+			page_url: pageInfo?.page_url || '',
+			page_title: pageInfo?.page_title || ''
+		};
+		if (env.suggestion_title !== undefined) {
+			payload.suggestion_title = env.suggestion_title;
+		}
+		if (env.suggestion_options !== undefined) {
+			payload.suggestion_options = env.suggestion_options;
+		}
+
+		const postRes = await requestWithTimeout(`${baseUrl}/api/tasks`, {
+			method: 'post',
+			headers: { 'Content-Type': 'application/json' },
+			data: payload
+		});
+		if (postRes.status < 200 || postRes.status >= 300) {
+			return [
+				{
+					name: 'OCS Agent',
+					homepage: baseUrl,
+					results: [],
+					error: `Agent Bridge 入队失败 (HTTP ${postRes.status})`
+				}
+			];
+		}
+		const parsed = JSON.parse(postRes.responseText || '{}');
+		taskId = typeof parsed.task_id === 'string' ? parsed.task_id : '';
+		if (!taskId) {
+			return [
+				{
+					name: 'OCS Agent',
+					homepage: baseUrl,
+					results: [],
+					error: 'Agent Bridge 未返回有效的 task_id'
+				}
+			];
+		}
+	} catch (err: any) {
+		return [
+			{
+				name: 'OCS Agent',
+				homepage: baseUrl,
+				results: [],
+				error: `连接 Agent Bridge 失败：${err?.message || String(err)}`
+			}
+		];
+	}
+
+	const deadline = Date.now() + 180000;
+	let consecutiveErrors = 0;
+
+	while (Date.now() < deadline) {
+		await $.sleep(2000);
+		try {
+			const pollRes = await requestWithTimeout(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}`, {
+				method: 'get'
+			});
+			consecutiveErrors = 0;
+			if (pollRes.status === 404) {
+				return [
+					{
+						name: 'OCS Agent',
+						homepage: baseUrl,
+						results: [],
+						error: `Agent 任务不存在 (${taskId})`
+					}
+				];
+			}
+			if (pollRes.status < 200 || pollRes.status >= 300) {
+				continue;
+			}
+			const data = JSON.parse(pollRes.responseText || '{}');
+			if (data.status === 'done') {
+				const answer = typeof data.answer === 'string' ? data.answer.trim() : '';
+				if (!answer) {
+					return [
+						{
+							name: 'OCS Agent',
+							homepage: baseUrl,
+							results: [],
+							error: data.note || 'Agent 返回空答案'
+						}
+					];
+				}
+				return [
+					{
+						name: 'OCS Agent',
+						homepage: baseUrl,
+						results: [
+							{
+								question: env.title,
+								answer,
+								extra_data: {
+									ai: true,
+									task_id: taskId,
+									...(data.note ? { note: data.note } : {})
+								}
+							}
+						]
+					}
+				];
+			}
+			if (data.status === 'error') {
+				return [
+					{
+						name: 'OCS Agent',
+						homepage: baseUrl,
+						results: [],
+						error: data.note || 'Agent 答题失败'
+					}
+				];
+			}
+		} catch (err: any) {
+			consecutiveErrors++;
+			if (consecutiveErrors > 3) {
+				return [
+					{
+						name: 'OCS Agent',
+						homepage: baseUrl,
+						results: [],
+						error: `轮询 Agent 答案失败：${err?.message || String(err)}`
+					}
+				];
+			}
+		}
+	}
+
+	return [
+		{
+			name: 'OCS Agent',
+			homepage: baseUrl,
+			results: [],
+			error: '等待 Agent 答题超时（180s）'
+		}
+	];
+}
 
 /** commonWork 单次调用的可变状态（render 处理器通过绑定引用读取，重复调用时替换引用避免串台） */
 interface CommonWorkState {
@@ -219,7 +420,7 @@ export function commonWork(options: {
 	if (iframeControl) {
 		// 子 iframe 操控模式：$message 经 cors 转发到顶层时无法执行交互回调（取消/倒计时结束），
 		// 不能使用交互式预检；但自动答题必须触发，简化为直接校验题库配置 + 延迟自动开始
-		if (workOptions.answererWrappers.length === 0) {
+		if (workOptions.answererWrappers.length === 0 && !isAgentAnswerEnabled()) {
 			state.checkFailed = true;
 			answerWrapperEmptyWarning(0);
 		} else {
@@ -604,9 +805,9 @@ export function createCommonAnswerer(options: {
 		}
 		const titleImages = titleResult.images;
 
-		return await BackgroundProject.scripts.data.methods.searchAnswerInCaches(title, async () => {
-			await $.sleep((options.period ?? 3) * 1000);
-			const optResult = normalize(
+		const agentEnabled = isAgentAnswerEnabled();
+		const readOptionsResult = () =>
+			normalize(
 				options.optionsTransform
 					? options.optionsTransform(elements, ctx)
 					: (ctx.elements.options ?? [])
@@ -614,6 +815,13 @@ export function createCommonAnswerer(options: {
 							.map((o: HTMLElement | undefined) => o!.innerText)
 							.join('\n')
 			);
+		const preOptResult = agentEnabled ? readOptionsResult() : undefined;
+		const cacheKey =
+			agentEnabled && preOptResult?.text.trim() ? `${title}\n[OPTIONS]\n${preOptResult.text.trim()}` : title;
+
+		return await BackgroundProject.scripts.data.methods.searchAnswerInCaches(cacheKey, async () => {
+			await $.sleep((options.period ?? 3) * 1000);
+			const optResult = preOptResult ?? readOptionsResult();
 			const questionHasImages =
 				(titleImages?.length ?? 0) + (optResult.images?.length ?? 0) > 0 ||
 				QUESTION_IMAGE_REGEX.test(title) ||
@@ -647,7 +855,23 @@ export function createCommonAnswerer(options: {
 					duration: 10
 				});
 			}
-			const searchInfos = await defaultAnswerWrapperHandler(options.answererWrappers, env);
+
+			const realWrappers = (options.answererWrappers || []).filter((w) => w.name !== OCS_AGENT_VIRTUAL_WRAPPER_NAME);
+			const agentMode = CommonProject.scripts.settings.cfg.agentMode || 'only';
+			let searchInfos: SearchInformation[];
+
+			if (!agentEnabled) {
+				searchInfos = await defaultAnswerWrapperHandler(realWrappers, env);
+			} else if (agentMode === 'only') {
+				searchInfos = await requestAgentAnswer(env, getCurrentPageMeta());
+			} else {
+				searchInfos = realWrappers.length > 0 ? await defaultAnswerWrapperHandler(realWrappers, env) : [];
+				if (!hasValidSearchAnswer(searchInfos)) {
+					const agentInfos = await requestAgentAnswer(env, getCurrentPageMeta());
+					searchInfos = [...searchInfos, ...agentInfos];
+				}
+			}
+
 			// 将 AI 答案中的 [图片N] 占位符还原为对应图片 URL，使选项匹配可以命中图片选项。
 			// imageUrls 与实际上传的 env.images 严格同序（createImageSuggestion 单一数据源，含转换失败过滤）。
 			// 覆盖服务端未还原的场景：标题图占位符 / 选项行数不对齐 / 第三方题库。
@@ -660,6 +884,26 @@ export function createCommonAnswerer(options: {
 					}
 				}
 			}
+
+			if (agentEnabled && CommonProject.scripts.settings.cfg.enableQuestionCaches !== false) {
+				const cacheItems = searchInfos
+					.map((info) =>
+						info.results
+							.filter((res) => Boolean(res.answer && res.answer.trim()))
+							.map((res) => ({
+								title: cacheKey,
+								answer: res.answer,
+								from: info.name,
+								homepage: info.homepage || '',
+								ai: Boolean((res.extra_data as any)?.ai)
+							}))
+					)
+					.flat();
+				if (cacheItems.length > 0) {
+					await BackgroundProject.scripts.data.methods.addQuestionCache(...cacheItems);
+				}
+			}
+
 			return searchInfos;
 		});
 	};
@@ -682,7 +926,7 @@ function workPreCheckMessage(
 ) {
 	const { onrun, onNoAnswererWrappers, onclose, ...opts } = options;
 
-	if (opts.answererWrappers.length === 0) {
+	if (opts.answererWrappers.length === 0 && !isAgentAnswerEnabled()) {
 		onNoAnswererWrappers?.(opts);
 		return answerWrapperEmptyWarning(0);
 	} else {

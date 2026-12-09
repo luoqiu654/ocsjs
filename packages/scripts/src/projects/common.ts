@@ -14,9 +14,12 @@ import { enableCopy } from '../utils';
 import { SearchInfosElement } from '../elements/search.infos';
 import { dropdownStyle } from '../utils/configs';
 import {
+	OCS_AGENT_VIRTUAL_WRAPPER_NAME,
 	buildAnswererEnv,
 	createAnswererWrappersSignature,
-	isAnswererWrappersSupportImageOptimize
+	isAgentAnswerEnabled,
+	isAnswererWrappersSupportImageOptimize,
+	requestAgentAnswer
 } from '../utils/work';
 import { IMAGE_URL_REGEX } from '../utils/answerer-env';
 import {
@@ -934,6 +937,38 @@ export const CommonProject = Project.create({
 						this.onclick = () => openAnswererModal('custom');
 					}
 				},
+				agentEnabled: {
+					label: '启用 AI Agent 答题',
+					defaultValue: true,
+					attrs: {
+						type: 'checkbox',
+						title: '启用后可通过本地 OCS Agent Bridge 自动交由 Codex / Antigravity 等 AI Agent 答题。'
+					}
+				},
+				agentUrl: {
+					label: 'Agent Bridge 地址',
+					defaultValue: 'http://127.0.0.1:18432',
+					attrs: {
+						placeholder: 'http://127.0.0.1:18432',
+						title: '本地 OCS Agent HTTP Bridge 服务地址，默认 http://127.0.0.1:18432'
+					}
+				},
+				agentMode: {
+					label: 'Agent 答题模式',
+					tag: 'select',
+					defaultValue: 'only' as 'only' | 'fallback',
+					options: [
+						['only', '仅使用 AI Agent（only）', '跳过传统题库，所有题目直接交由本地 AI Agent 解答'],
+						[
+							'fallback',
+							'传统题库优先，未命中回退 Agent（fallback）',
+							'先查询已配置的传统题库，未命中有效答案时自动回退至本地 AI Agent'
+						]
+					],
+					attrs: {
+						title: '选择 AI Agent 与传统题库的协同策略'
+					}
+				},
 				upload: {
 					label: '提交方式（提交率）',
 					tag: 'select',
@@ -1201,9 +1236,22 @@ export const CommonProject = Project.create({
 						/**
 						 * 过滤掉被禁用的题库
 						 */
-						workOptions.answererWrappers = workOptions.answererWrappers.filter(
-							(aw) => this.cfg.disabledAnswererWrapperNames.find((daw) => daw === aw.name) === undefined
+						workOptions.answererWrappers = (workOptions.answererWrappers || []).filter(
+							(aw) => (this.cfg.disabledAnswererWrapperNames || []).find((daw) => daw === aw.name) === undefined
 						);
+
+						if (workOptions.agentEnabled && workOptions.answererWrappers.length === 0) {
+							workOptions.answererWrappers = [
+								{
+									name: OCS_AGENT_VIRTUAL_WRAPPER_NAME,
+									url: workOptions.agentUrl || 'http://127.0.0.1:18432',
+									method: 'post',
+									type: 'GM_xmlhttpRequest',
+									headers: {},
+									handler: 'return () => undefined'
+								}
+							];
+						}
 
 						return workOptions;
 					},
@@ -1301,10 +1349,13 @@ export const CommonProject = Project.create({
 			// 实时更新内部设置
 			oncomplete({ OCS_TYPE }) {
 				this.cfg.OCS_TYPE = OCS_TYPE;
-				AnswerWrapperHandlerConfig.timeout_seconds = this.cfg.answerWrapperHandlerTimeout;
-				this.onConfigChange('answerWrapperHandlerTimeout', (sec) => {
-					AnswerWrapperHandlerConfig.timeout_seconds = sec;
-				});
+				const syncAnswerTimeout = () => {
+					const base = this.cfg.answerWrapperHandlerTimeout;
+					AnswerWrapperHandlerConfig.timeout_seconds = this.cfg.agentEnabled ? Math.max(base, 180) : base;
+				};
+				syncAnswerTimeout();
+				this.onConfigChange('answerWrapperHandlerTimeout', syncAnswerTimeout);
+				this.onConfigChange('agentEnabled', syncAnswerTimeout);
 
 				// 图片题优化兼容性检测：仅提示，不限制。
 				// 因为上传内容由题库配置占位符决定，原题 title / options 不再被覆盖，
@@ -1725,8 +1776,10 @@ export const CommonProject = Project.create({
 				});
 
 				const search = async (value: string) => {
-					if (CommonProject.scripts.settings.cfg.answererWrappers.length === 0) {
-						$modal.alert({ content: '请先在 通用-全局设置 配置题库，才能进行在线搜题。' });
+					const agentEnabled = isAgentAnswerEnabled();
+					const wrappers = CommonProject.scripts.settings.cfg.answererWrappers || [];
+					if (wrappers.length === 0 && !agentEnabled) {
+						$modal.alert({ content: '请先在 通用-全局设置 配置题库，或启用 AI Agent 答题。' });
 						return;
 					}
 
@@ -1738,7 +1791,20 @@ export const CommonProject = Project.create({
 							title: value,
 							enableImageOptimize: CommonProject.scripts.settings.cfg.imageOptimize
 						});
-						const infos = await defaultAnswerWrapperHandler(CommonProject.scripts.settings.cfg.answererWrappers, env);
+						const agentMode = CommonProject.scripts.settings.cfg.agentMode || 'only';
+						let infos =
+							!agentEnabled || agentMode === 'fallback'
+								? wrappers.length > 0
+									? await defaultAnswerWrapperHandler(wrappers, env)
+									: []
+								: [];
+						if (agentEnabled && (agentMode === 'only' || !infos.some((i) => i.results.some((r) => Boolean(r.answer?.trim()))))) {
+							const agentInfos = await requestAgentAnswer(env, {
+								page_url: location.href,
+								page_title: document.title
+							});
+							infos = [...infos, ...agentInfos];
+						}
 						// 耗时计算
 						const resume = ((Date.now() - t) / 1000).toFixed(2);
 
