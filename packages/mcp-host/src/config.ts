@@ -13,10 +13,15 @@ export const PROFILES_DIR = path.join(RUNTIME_DIR, 'profiles');
 export const TMP_IMAGES_DIR = path.join(RUNTIME_DIR, 'tmp-images');
 export const DIST_DIR = path.join(REPO_ROOT, 'dist');
 
+export const OCS_AGENT_VERSION = '1.1.0';
 export const BRIDGE_HOST = '127.0.0.1';
 export const DEFAULT_BRIDGE_PORT = 18432;
 
 const PROFILE_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export function isStrictPortMode(): boolean {
+	return process.env.OCS_AGENT_STRICT_PORT === '1';
+}
 
 /** Force Playwright to resolve browser binaries strictly from D-drive .runtime/browsers. */
 export function ensurePlaywrightEnv(): string {

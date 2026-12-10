@@ -36,8 +36,225 @@ export type { ImageSuggestionResult };
 
 export const OCS_AGENT_VIRTUAL_WRAPPER_NAME = '__OCS_AGENT_VIRTUAL__';
 
+export interface AgentStudyScope {
+	max_major_chapter?: number;
+	chapter_prefix?: string;
+	current_section_only?: boolean;
+	max_sections?: number;
+}
+
+export interface AgentControlState {
+	paused: boolean;
+	pause_reason?: string;
+	scope?: AgentStudyScope;
+	updated_at?: number;
+}
+
+let cachedAgentControl: AgentControlState = { paused: false };
+
 export function isAgentAnswerEnabled(): boolean {
 	return Boolean(CommonProject.scripts.settings.cfg.agentEnabled);
+}
+
+function getAgentBridgeConfig(): { baseUrl: string; token: string } {
+	const rawUrl = String(CommonProject.scripts.settings.cfg.agentUrl || 'http://127.0.0.1:18432').trim();
+	const baseUrl = (rawUrl || 'http://127.0.0.1:18432').replace(/\/+$/, '');
+	const token = String(CommonProject.scripts.settings.cfg.agentToken || '').trim();
+	return { baseUrl, token };
+}
+
+function applyControlState(control?: AgentControlState): void {
+	if (!control || typeof control !== 'object') {
+		return;
+	}
+	cachedAgentControl = {
+		paused: Boolean(control.paused),
+		pause_reason: control.pause_reason,
+		scope: control.scope ? { ...control.scope } : undefined,
+		updated_at: control.updated_at
+	};
+}
+
+export function isAgentStudyPaused(): boolean {
+	const g = globalThis as any;
+	if (g.__OCS_AGENT_PAUSED__ === true) {
+		return true;
+	}
+	if (g.__OCS_AGENT_PAUSED__ === false) {
+		return cachedAgentControl.paused;
+	}
+	try {
+		if (typeof top !== 'undefined' && (top as any)?.__OCS_AGENT_PAUSED__ === true) {
+			return true;
+		}
+	} catch {
+		// ignore cross-origin top access
+	}
+	return Boolean(cachedAgentControl.paused);
+}
+
+export function getEffectiveStudyScope(): AgentStudyScope | undefined {
+	const g = globalThis as any;
+	if (g.__OCS_AGENT_SCOPE__ && typeof g.__OCS_AGENT_SCOPE__ === 'object') {
+		return g.__OCS_AGENT_SCOPE__ as AgentStudyScope;
+	}
+	try {
+		if (typeof top !== 'undefined' && (top as any)?.__OCS_AGENT_SCOPE__) {
+			return (top as any).__OCS_AGENT_SCOPE__ as AgentStudyScope;
+		}
+	} catch {
+		// ignore cross-origin top access
+	}
+	return cachedAgentControl.scope;
+}
+
+async function bridgeHttpRequest(
+	url: string,
+	opts: {
+		method: 'get' | 'post';
+		headers?: Record<string, string>;
+		data?: Record<string, any>;
+		timeoutMs?: number;
+	}
+): Promise<{ status: number; responseText: string }> {
+	const requestType: 'GM_xmlhttpRequest' | 'fetch' =
+		typeof GM_xmlhttpRequest !== 'undefined' ? 'GM_xmlhttpRequest' : 'fetch';
+	const timeoutMs = opts.timeoutMs ?? 15000;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			request(url, {
+				type: requestType,
+				method: opts.method,
+				responseType: 'text',
+				headers: opts.headers,
+				data: opts.data,
+				anyStatus: true
+			}) as unknown as Promise<{ status: number; responseText: string }>,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => reject(new Error('Agent Bridge 请求超时')), timeoutMs);
+			})
+		]);
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+	}
+}
+
+export async function sendAgentHeartbeat(runtimeState?: Record<string, any>): Promise<AgentControlState | undefined> {
+	if (!isAgentAnswerEnabled()) {
+		return undefined;
+	}
+	const { baseUrl, token } = getAgentBridgeConfig();
+	if (!token) {
+		return undefined;
+	}
+	try {
+		const infos = typeof GM_info !== 'undefined' ? GM_info : undefined;
+		const res = await bridgeHttpRequest(`${baseUrl}/api/heartbeat`, {
+			method: 'post',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-OCS-Agent-Token': token
+			},
+			data: {
+				script_version: infos?.script?.version || '',
+				script_handler: infos?.scriptHandler || '',
+				page_url: typeof location !== 'undefined' ? location.href : '',
+				...(runtimeState ? { runtime_state: runtimeState } : {})
+			},
+			timeoutMs: 5000
+		});
+		if (res.status >= 200 && res.status < 300) {
+			const parsed = JSON.parse(res.responseText || '{}');
+			if (parsed.control) {
+				applyControlState(parsed.control);
+				return parsed.control as AgentControlState;
+			}
+		}
+	} catch {
+		// ignore transient heartbeat failure
+	}
+	return undefined;
+}
+
+export async function fetchAgentControlState(): Promise<AgentControlState | undefined> {
+	if (!isAgentAnswerEnabled()) {
+		return undefined;
+	}
+	const { baseUrl, token } = getAgentBridgeConfig();
+	if (!token) {
+		return undefined;
+	}
+	try {
+		const res = await bridgeHttpRequest(`${baseUrl}/api/control`, {
+			method: 'get',
+			headers: {
+				'X-OCS-Agent-Token': token
+			},
+			timeoutMs: 5000
+		});
+		if (res.status >= 200 && res.status < 300) {
+			const parsed = JSON.parse(res.responseText || '{}');
+			if (parsed.control) {
+				applyControlState(parsed.control);
+				return parsed.control as AgentControlState;
+			}
+		}
+	} catch {
+		// ignore transient control fetch failure
+	}
+	return undefined;
+}
+
+export async function reportAgentRuntimeState(state: Record<string, any>): Promise<void> {
+	if (!isAgentAnswerEnabled()) {
+		return;
+	}
+	const { baseUrl, token } = getAgentBridgeConfig();
+	if (!token) {
+		return;
+	}
+	try {
+		const res = await bridgeHttpRequest(`${baseUrl}/api/runtime-state`, {
+			method: 'post',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-OCS-Agent-Token': token
+			},
+			data: state,
+			timeoutMs: 5000
+		});
+		if (res.status >= 200 && res.status < 300) {
+			const parsed = JSON.parse(res.responseText || '{}');
+			if (parsed.control) {
+				applyControlState(parsed.control);
+			}
+		}
+	} catch {
+		// ignore transient runtime state failure
+	}
+}
+
+export async function cancelAgentTask(baseUrl: string, taskId: string, reason: string, token?: string): Promise<void> {
+	if (!taskId) {
+		return;
+	}
+	const authToken = token ?? getAgentBridgeConfig().token;
+	try {
+		await bridgeHttpRequest(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+			method: 'post',
+			headers: {
+				'Content-Type': 'application/json',
+				...(authToken ? { 'X-OCS-Agent-Token': authToken } : {})
+			},
+			data: { reason },
+			timeoutMs: 5000
+		});
+	} catch {
+		// best-effort cancel
+	}
 }
 
 function hasValidSearchAnswer(searchInfos: SearchInformation[]): boolean {
@@ -57,38 +274,11 @@ function getCurrentPageMeta(): { page_url: string; page_title: string } {
  */
 export async function requestAgentAnswer(
 	env: Record<string, any>,
-	pageInfo?: { page_url?: string; page_title?: string }
+	pageInfo?: { page_url?: string; page_title?: string },
+	timingOpts?: { pollTimeoutMs?: number; pollIntervalMs?: number }
 ): Promise<SearchInformation[]> {
-	const rawUrl = String(CommonProject.scripts.settings.cfg.agentUrl || 'http://127.0.0.1:18432').trim();
-	const baseUrl = (rawUrl || 'http://127.0.0.1:18432').replace(/\/+$/, '');
-	const requestType: 'GM_xmlhttpRequest' | 'fetch' =
-		typeof GM_xmlhttpRequest !== 'undefined' ? 'GM_xmlhttpRequest' : 'fetch';
-
-	const requestWithTimeout = async (
-		url: string,
-		opts: { method: 'get' | 'post'; headers?: Record<string, string>; data?: Record<string, any> }
-	): Promise<{ status: number; responseText: string }> => {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		try {
-			return await Promise.race([
-				request(url, {
-					type: requestType,
-					method: opts.method,
-					responseType: 'text',
-					headers: opts.headers,
-					data: opts.data,
-					anyStatus: true
-				}) as unknown as Promise<{ status: number; responseText: string }>,
-				new Promise<never>((_resolve, reject) => {
-					timer = setTimeout(() => reject(new Error('Agent Bridge 请求超时')), 15000);
-				})
-			]);
-		} finally {
-			if (timer !== undefined) {
-				clearTimeout(timer);
-			}
-		}
-	};
+	const { baseUrl, token } = getAgentBridgeConfig();
+	const authHeaders: Record<string, string> = token ? { 'X-OCS-Agent-Token': token } : {};
 
 	let taskId = '';
 	try {
@@ -107,9 +297,12 @@ export async function requestAgentAnswer(
 			payload.suggestion_options = env.suggestion_options;
 		}
 
-		const postRes = await requestWithTimeout(`${baseUrl}/api/tasks`, {
+		const postRes = await bridgeHttpRequest(`${baseUrl}/api/tasks`, {
 			method: 'post',
-			headers: { 'Content-Type': 'application/json' },
+			headers: {
+				'Content-Type': 'application/json',
+				...authHeaders
+			},
 			data: payload
 		});
 		if (postRes.status < 200 || postRes.status >= 300) {
@@ -145,14 +338,17 @@ export async function requestAgentAnswer(
 		];
 	}
 
-	const deadline = Date.now() + 180000;
+	const pollTimeoutMs = timingOpts?.pollTimeoutMs ?? 180000;
+	const pollIntervalMs = timingOpts?.pollIntervalMs ?? 2000;
+	const deadline = Date.now() + pollTimeoutMs;
 	let consecutiveErrors = 0;
 
 	while (Date.now() < deadline) {
-		await $.sleep(2000);
+		await $.sleep(Math.min(pollIntervalMs, Math.max(50, deadline - Date.now())));
 		try {
-			const pollRes = await requestWithTimeout(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}`, {
-				method: 'get'
+			const pollRes = await bridgeHttpRequest(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}`, {
+				method: 'get',
+				headers: authHeaders
 			});
 			consecutiveErrors = 0;
 			if (pollRes.status === 404) {
@@ -199,19 +395,20 @@ export async function requestAgentAnswer(
 					}
 				];
 			}
-			if (data.status === 'error') {
+			if (data.status === 'error' || data.status === 'cancelled') {
 				return [
 					{
 						name: 'OCS Agent',
 						homepage: baseUrl,
 						results: [],
-						error: data.note || 'Agent 答题失败'
+						error: data.note || (data.status === 'cancelled' ? 'Agent 任务已取消' : 'Agent 答题失败')
 					}
 				];
 			}
 		} catch (err: any) {
 			consecutiveErrors++;
 			if (consecutiveErrors > 3) {
+				await cancelAgentTask(baseUrl, taskId, 'poll_error_aborted', token);
 				return [
 					{
 						name: 'OCS Agent',
@@ -224,12 +421,13 @@ export async function requestAgentAnswer(
 		}
 	}
 
+	await cancelAgentTask(baseUrl, taskId, 'poll_timeout_180s', token);
 	return [
 		{
 			name: 'OCS Agent',
 			homepage: baseUrl,
 			results: [],
-			error: '等待 Agent 答题超时（180s）'
+			error: `等待 Agent 答题超时（${Math.round(pollTimeoutMs / 1000)}s）`
 		}
 	];
 }

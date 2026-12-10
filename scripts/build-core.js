@@ -54,12 +54,13 @@ function createOptions(ocs) {
 		.join(' ');
 
 	const matchMetadata = Array.from(
-		new Set(
-			ocs
+		new Set([
+			...ocs
 				.definedProjects()
 				.map((p) => (p.domains || []).map((d) => `*://*.${d}/*`))
-				.flat()
-		)
+				.flat(),
+			'http://127.0.0.1/ocs-bridge-bootstrap*'
+		])
 	);
 
 	return {

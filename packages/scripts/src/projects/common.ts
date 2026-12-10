@@ -17,9 +17,11 @@ import {
 	OCS_AGENT_VIRTUAL_WRAPPER_NAME,
 	buildAnswererEnv,
 	createAnswererWrappersSignature,
+	fetchAgentControlState,
 	isAgentAnswerEnabled,
 	isAnswererWrappersSupportImageOptimize,
-	requestAgentAnswer
+	requestAgentAnswer,
+	sendAgentHeartbeat
 } from '../utils/work';
 import { IMAGE_URL_REGEX } from '../utils/answerer-env';
 import {
@@ -199,6 +201,46 @@ export const CommonProject = Project.create({
 	name: '通用',
 	domains: [],
 	scripts: {
+		bridgeBootstrap: new Script({
+			name: '🔗 Agent Bridge 握手',
+			hideInPanel: true,
+			matches: [['Agent Bridge Bootstrap', /^http:\/\/127\.0\.0\.1(?::\d+)?\/ocs-bridge-bootstrap/]],
+			namespace: 'common.agent-bootstrap',
+			onstart() {
+				const syncBootstrapConfig = async () => {
+					if (document.documentElement?.dataset?.ocsAgentBootstrapped === '1') {
+						return;
+					}
+					const el = document.getElementById('ocs-bridge-config');
+					if (!el) {
+						return;
+					}
+					try {
+						const raw = el.textContent || '{}';
+						el.remove();
+						const parsed = JSON.parse(raw);
+						if (typeof parsed.agentUrl === 'string' && parsed.agentUrl) {
+							CommonProject.scripts.settings.cfg.agentUrl = parsed.agentUrl;
+						}
+						if (typeof parsed.agentToken === 'string' && parsed.agentToken) {
+							CommonProject.scripts.settings.cfg.agentToken = parsed.agentToken;
+						}
+						if (document.documentElement) {
+							document.documentElement.dataset.ocsAgentBootstrapped = '1';
+						}
+						await sendAgentHeartbeat({ bootstrap: true });
+					} catch {
+						// ignore malformed bootstrap payload
+					}
+				};
+				void syncBootstrapConfig();
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', () => {
+						void syncBootstrapConfig();
+					});
+				}
+			}
+		}),
 		guide: new Script({
 			name: '🏠 使用教程',
 			matches: [['所有页面', /.*/]],
@@ -953,6 +995,9 @@ export const CommonProject = Project.create({
 						title: '本地 OCS Agent HTTP Bridge 服务地址，默认 http://127.0.0.1:18432'
 					}
 				},
+				agentToken: {
+					defaultValue: ''
+				},
 				agentMode: {
 					label: 'Agent 答题模式',
 					tag: 'select',
@@ -1349,6 +1394,9 @@ export const CommonProject = Project.create({
 			// 实时更新内部设置
 			oncomplete({ OCS_TYPE }) {
 				this.cfg.OCS_TYPE = OCS_TYPE;
+				if (typeof document !== 'undefined' && document.documentElement) {
+					document.documentElement.dataset.ocsAgentMounted = '1';
+				}
 				const syncAnswerTimeout = () => {
 					const base = this.cfg.answerWrapperHandlerTimeout;
 					AnswerWrapperHandlerConfig.timeout_seconds = this.cfg.agentEnabled ? Math.max(base, 180) : base;
@@ -1356,6 +1404,19 @@ export const CommonProject = Project.create({
 				syncAnswerTimeout();
 				this.onConfigChange('answerWrapperHandlerTimeout', syncAnswerTimeout);
 				this.onConfigChange('agentEnabled', syncAnswerTimeout);
+
+				if (
+					typeof self !== 'undefined' &&
+					typeof top !== 'undefined' &&
+					self === top &&
+					typeof location !== 'undefined' &&
+					!location.pathname.startsWith('/ocs-bridge-bootstrap')
+				) {
+					void sendAgentHeartbeat({ mounted: true });
+					window.setInterval(() => {
+						void fetchAgentControlState();
+					}, 10000);
+				}
 
 				// 图片题优化兼容性检测：仅提示，不限制。
 				// 因为上传内容由题库配置占位符决定，原题 title / options 不再被覆盖，

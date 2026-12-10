@@ -18,11 +18,18 @@ import { $modal, h, $store, MessageElement, Project, Script, $qs, $gm, $qsa, $ui
 import { CommonEvents, CommonProject } from './common';
 import { workNotes, volume, playbackRate, dropdownStyle } from '../utils/configs';
 import {
+	AgentStudyScope,
 	answerWrapperEmptyWarning,
+	buildAnswererEnv,
 	commonWork,
 	createCommonAnswerer,
 	extractTextWithImages,
+	getEffectiveStudyScope,
+	isAgentAnswerEnabled,
+	isAgentStudyPaused,
 	removeRedundantWords,
+	reportAgentRuntimeState,
+	requestAgentAnswer,
 	simplifyWorkResult,
 	updateDynamicResult
 } from '../utils/work';
@@ -73,7 +80,99 @@ const state = {
 	}
 };
 
-type VideoQuizStrategy = 'random' | 'ignore';
+type VideoQuizStrategy = 'agent' | 'pause' | 'random' | 'ignore';
+
+const CN_DIGIT_MAP: Record<string, number> = {
+	零: 0,
+	〇: 0,
+	一: 1,
+	二: 2,
+	两: 2,
+	三: 3,
+	四: 4,
+	五: 5,
+	六: 6,
+	七: 7,
+	八: 8,
+	九: 9
+};
+
+export function parseChineseNumeral(raw: string): number | undefined {
+	const s = raw.trim();
+	if (!s) return undefined;
+	if (/^\d+$/.test(s)) {
+		return parseInt(s, 10);
+	}
+	if (s === '十') return 10;
+	if (s.includes('百')) {
+		const [hPart, rest = ''] = s.split('百');
+		const hundreds = hPart ? CN_DIGIT_MAP[hPart] ?? 0 : 1;
+		const tail = rest ? parseChineseNumeral(rest.replace(/^零/, '')) ?? 0 : 0;
+		return hundreds * 100 + tail;
+	}
+	if (s.includes('十')) {
+		const [tPart, oPart = ''] = s.split('十');
+		const tens = tPart ? CN_DIGIT_MAP[tPart] ?? 0 : 1;
+		const ones = oPart ? CN_DIGIT_MAP[oPart] ?? 0 : 0;
+		return tens * 10 + ones;
+	}
+	if (s.length === 1 && CN_DIGIT_MAP[s] !== undefined) {
+		return CN_DIGIT_MAP[s];
+	}
+	return undefined;
+}
+
+export function extractMajorChapterNumber(titleOrIndexText: string, domGroupIndex?: number): number | undefined {
+	const text = (titleOrIndexText || '').trim();
+	const dotMatch = text.match(/^\s*(\d+)\s*\.\s*\d+/);
+	if (dotMatch) {
+		return parseInt(dotMatch[1], 10);
+	}
+	const zhMatch = text.match(/^\s*第\s*(\d+|[零〇一二两三四五六七八九十百]+)\s*[章讲单元模块篇]/);
+	if (zhMatch) {
+		return parseChineseNumeral(zhMatch[1]);
+	}
+	const plainMatch = text.match(/^\s*(\d+)(?:[、.\s]|$)/);
+	if (plainMatch) {
+		return parseInt(plainMatch[1], 10);
+	}
+	return domGroupIndex;
+}
+
+export function isChapterAllowedByScope(
+	chapter: { title: string; majorChapter?: number; chapterId?: string },
+	scope?: AgentStudyScope
+): boolean {
+	if (!scope) {
+		return true;
+	}
+	if (scope.chapter_prefix) {
+		const prefix = scope.chapter_prefix.trim();
+		if (prefix) {
+			const prefixMatched = chapter.title.trim().startsWith(prefix);
+			const prefixNum = extractMajorChapterNumber(prefix);
+			if (!prefixMatched && !(prefixNum !== undefined && chapter.majorChapter === prefixNum)) {
+				return false;
+			}
+		}
+	}
+	if (scope.max_major_chapter !== undefined && chapter.majorChapter !== undefined) {
+		if (chapter.majorChapter > scope.max_major_chapter) {
+			return false;
+		}
+	}
+	return true;
+}
+
+export function shouldResetMediaCurrentTime(opts: {
+	restudy?: boolean;
+	currentTime: number;
+	duration: number;
+}): boolean {
+	return Boolean(
+		opts.restudy && Number.isFinite(opts.duration) && opts.duration > 0 && opts.currentTime >= opts.duration - 1
+	);
+}
 
 type Attachment = {
 	/** 只有当 module 为 音视频（并且已经播放完成）时才会有这个属性 */
@@ -238,14 +337,16 @@ export const CXProject = Project.create({
 					label: '视频内题目',
 					tag: 'select',
 					options: [
-						['random', '随机答题'],
+						['agent', 'AI Agent 答题（未命中则暂停等待）'],
+						['pause', '暂停视频并等待处理'],
+						['random', '随机答题（不推荐）'],
 						['ignore', '忽略']
 					],
 					attrs: {
 						title:
-							'视频有时在学习过程中会弹出题目，这个好像并不计算在分数内，所以可以忽略，视频可以正常观看，这里提供几个方法处理题目'
+							'视频学习过程中弹出题目时的处理策略：默认交由 AI Agent 作答并在失败时暂停等待核实，严禁静默乱选或强制移除题目。'
 					},
-					defaultValue: 'random' as VideoQuizStrategy
+					defaultValue: 'agent' as VideoQuizStrategy
 				},
 				mode: {
 					label: '跳转模式',
@@ -368,10 +469,20 @@ export const CXProject = Project.create({
 						placeholder: '根据任务数量智能判断'
 					},
 					defaultValue: undefined as undefined | number
+				},
+				chapterScopeLimit: {
+					elementClassName: 'config-details',
+					showIf: 'cx.new.study.enables',
+					label: '章节边界限制',
+					attrs: {
+						placeholder: '如 1 或 第一章（留空不限制）',
+						title: '限制自动学习与跳章范围（例如填写 1 表示仅完成第 1 章，到达第 2 章时自动停止）'
+					},
+					defaultValue: ''
 				}
 			},
 			onrender({ panel }) {
-				if (!CommonProject.scripts.settings.cfg.answererWrappers?.length) {
+				if (!CommonProject.scripts.settings.cfg.answererWrappers?.length && !isAgentAnswerEnabled()) {
 					answerWrapperEmptyWarning(10);
 				}
 
@@ -779,12 +890,21 @@ export const CXProject = Project.create({
 				}
 
 				// 寻找需要运行的任务
+				if (isAgentStudyPaused()) {
+					return;
+				}
 				if (CXProject.scripts.study.cfg.autoJumpToUnFinishJob) {
-					// 过滤掉已完成的章节
-					chapters = chapters.filter((chapter) => chapter.unFinishCount !== 0);
+					const activeScope = resolveEffectiveCxScope();
+					// 过滤掉已完成的章节与超出边界范围的章节
+					chapters = chapters.filter(
+						(chapter) => chapter.unFinishCount !== 0 && isChapterAllowedByScope(chapter, activeScope)
+					);
 
 					if (chapters.length === 0) {
-						$message.warn({ content: '页面任务点数量为空! 请刷新重试!' });
+						const scopeMsg = activeScope
+							? '指定章节范围内任务点已完成，已按边界停止。'
+							: '页面任务点数量为空! 请刷新重试!';
+						$message.info({ content: scopeMsg });
 					} else {
 						const params = new URLSearchParams(window.location.href);
 						const courseId = params.get('courseId');
@@ -1713,12 +1833,29 @@ const CXAnalyses = {
 	},
 	/** 获取所有章节信息 */
 	getChapterInfos() {
-		return (top?.document ? $qsa(top.document, '[onclick^="getTeacherAjax"]') : []).map((el) => ({
-			element: el as HTMLElement,
-			chapterId: el.getAttribute('onclick')?.match(/\('(.*)','(.*)','(.*)'\)/)?.[3],
-			// @ts-ignore
-			unFinishCount: parseInt(el.parentElement.querySelector('.jobUnfinishCount')?.value || '0')
-		}));
+		const doc = top?.document;
+		const topGroups = doc ? $qsa(doc, '.posCatalog_first, .catalog_level > ul > li, #coursetree > ul > li') : [];
+		return (doc ? $qsa(doc, '[onclick^="getTeacherAjax"]') : []).map((el) => {
+			const htmlEl = el as HTMLElement;
+			const titleEl =
+				htmlEl.querySelector<HTMLElement>('.posCatalog_name, .chapterText, .catalog_name') || htmlEl;
+			const title = (titleEl.innerText || titleEl.textContent || htmlEl.getAttribute('title') || '').trim();
+			let domGroupIndex: number | undefined;
+			if (topGroups.length > 0) {
+				const idx = topGroups.findIndex((g) => g.contains(htmlEl));
+				if (idx >= 0) {
+					domGroupIndex = idx + 1;
+				}
+			}
+			return {
+				element: htmlEl,
+				chapterId: el.getAttribute('onclick')?.match(/\('(.*)','(.*)','(.*)'\)/)?.[3],
+				// @ts-ignore
+				unFinishCount: parseInt(el.parentElement.querySelector('.jobUnfinishCount')?.value || '0'),
+				title,
+				majorChapter: extractMajorChapterNumber(title, domGroupIndex)
+			};
+		});
 	},
 	scrollToActiveChapter() {
 		const activeChapter = top?.document ? $qs(top.document, '.posCatalog_active') : undefined;
@@ -1858,13 +1995,51 @@ function rateHack() {
 	}
 }
 
+function resolveEffectiveCxScope(): AgentStudyScope | undefined {
+	const remoteScope = getEffectiveStudyScope();
+	const rawLocal = String(CXProject.scripts.study.cfg.chapterScopeLimit || '').trim();
+	if (!remoteScope && !rawLocal) {
+		return undefined;
+	}
+	const merged: AgentStudyScope = remoteScope ? { ...remoteScope } : {};
+	if (rawLocal) {
+		if (/^\d+$/.test(rawLocal)) {
+			merged.max_major_chapter = merged.max_major_chapter ?? parseInt(rawLocal, 10);
+		} else {
+			const parsed = extractMajorChapterNumber(rawLocal);
+			if (parsed !== undefined) {
+				merged.max_major_chapter = merged.max_major_chapter ?? parsed;
+			}
+			merged.chapter_prefix = merged.chapter_prefix ?? rawLocal;
+		}
+	}
+	return merged;
+}
+
+function isAttachmentCompletedOnPlatform(frame?: HTMLIFrameElement, attachment?: Attachment): boolean | 'unknown' {
+	if (attachment?.isPassed === true) {
+		return true;
+	}
+	const container = frame?.closest?.('.ans-attach-ct') || frame?.parentElement;
+	if (container && container.classList.contains('ans-attach-ct')) {
+		return container.classList.contains('ans-job-finished');
+	}
+	return 'unknown';
+}
+
 /**
  * cx 任务学习
  */
 export async function study(opts: typeof CXProject.scripts.study.cfg) {
 	await $.sleep(3000);
 
+	if (isAgentStudyPaused()) {
+		$console.info('已收到暂停指令，停止当前页面任务点运行。');
+		return;
+	}
+
 	const searchedJobs: Job[] = [];
+	const failedJobs: Array<{ jobName: string; error: string }> = [];
 
 	let searching = true;
 
@@ -1885,13 +2060,26 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 	 * 如果10秒内既没有任务点，也暂停了搜索，则当前则没有任务点
 	 */
 	const runJobs = async () => {
+		if (isAgentStudyPaused()) {
+			$console.info('已收到暂停指令，中断后续任务点。');
+			return;
+		}
 		const job = searchJob(opts, searchedJobs);
 		// 如果存在任务点
 		if (job && job.func) {
 			try {
 				await job.func();
 			} catch (e) {
-				$console.error('未知错误', e);
+				const errText = e instanceof Error ? e.message : String(e);
+				const jobName =
+					job.attachment?.property?.name || job.attachment?.property?.title || job.mid || '未知任务点';
+				failedJobs.push({ jobName, error: errText });
+				$console.error('任务点执行失败（不视为完成）:', jobName, errText);
+				void reportAgentRuntimeState({
+					last_error: errText,
+					failed_job: jobName,
+					failed_jobs: failedJobs
+				});
 			}
 
 			await $.sleep(1000);
@@ -1913,6 +2101,25 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 
 	await runJobs();
 
+	if (isAgentStudyPaused()) {
+		const pauseMsg = '学习已暂停，停止后续自动跳转。';
+		$message.info({ content: pauseMsg });
+		$console.info(pauseMsg);
+		return;
+	}
+
+	if (failedJobs.length > 0) {
+		const failSummary = failedJobs.map((j) => `${j.jobName}: ${j.error}`).join('；');
+		const failMsg = `存在未完成或加载失败的任务点，已停止自动跳转以待恢复：${failSummary}`;
+		$message.error({ content: failMsg, duration: 0 });
+		$console.error(failMsg);
+		void reportAgentRuntimeState({
+			study_halted_reason: 'job_error',
+			failed_jobs: failedJobs
+		});
+		return;
+	}
+
 	// @ts-ignore
 	top._preChapterId = '';
 
@@ -1928,6 +2135,31 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 		$message.warn({ content: msg, duration: 0 });
 		$console.warn(msg);
 		return;
+	}
+
+	const activeScope = resolveEffectiveCxScope();
+	if (activeScope?.current_section_only && CXAnalyses.isInFinalTab()) {
+		const scopeMsg = '当前小节任务点已完成，已按 current_section_only 边界停止。';
+		$message.success({ content: scopeMsg, duration: 0 });
+		$console.info(scopeMsg);
+		void reportAgentRuntimeState({ scope_completed: true, scope_reason: 'current_section_only' });
+		return;
+	}
+	if (activeScope?.max_sections !== undefined) {
+		try {
+			const topWin = top as any;
+			const completedCount = (Number(topWin.__OCS_AGENT_SECTIONS_DONE__) || 0) + 1;
+			topWin.__OCS_AGENT_SECTIONS_DONE__ = completedCount;
+			if (completedCount >= activeScope.max_sections) {
+				const scopeMsg = `已完成 ${completedCount} 个小节，达到 max_sections=${activeScope.max_sections} 边界并停止。`;
+				$message.success({ content: scopeMsg, duration: 0 });
+				$console.info(scopeMsg);
+				void reportAgentRuntimeState({ scope_completed: true, scope_reason: 'max_sections' });
+				return;
+			}
+		} catch {
+			// ignore cross-origin top write
+		}
 	}
 
 	// 闯关模式卡死
@@ -1985,6 +2217,10 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 	$console.info(msg);
 	await $.sleep(3000);
 
+	if (isAgentStudyPaused()) {
+		return;
+	}
+
 	// 智能模式，并且当前已经完成全部小节，则自动跳章节
 	if (
 		CXProject.scripts.study.cfg.mode === 'job' &&
@@ -1999,16 +2235,21 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 			info.element.parentElement?.classList.contains('posCatalog_active')
 		);
 		const next_chapter = chapters.find((info, index) => {
-			return index > currentIndex && info.unFinishCount > 0;
+			return index > currentIndex && info.unFinishCount > 0 && isChapterAllowedByScope(info, activeScope);
 		});
 
 		if (!next_chapter) {
-			const content = '全部任务点已完成！';
+			const content = activeScope
+				? '指定章节范围内任务点已完成，已按边界停止！'
+				: '全部任务点已完成！';
 			$modal.alert({ content: content });
 			CommonProject.scripts.settings.methods.notificationBySetting(content, {
 				duration: 0,
 				extraTitle: '超星学习通学习脚本'
 			});
+			if (activeScope) {
+				void reportAgentRuntimeState({ scope_completed: true, scope_reason: 'chapter_boundary_reached' });
+			}
 			return;
 		}
 
@@ -2017,6 +2258,22 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 			CXAnalyses.scrollToActiveChapter();
 		}, 1000);
 		return;
+	}
+
+	// 处于当前大章最后一小节且存在章节边界限制时，校验下一节是否仍在允许的章节范围内
+	if (activeScope && CXAnalyses.isInFinalTab()) {
+		const chapters = CXAnalyses.getChapterInfos();
+		const currentIndex = chapters.findIndex((info) =>
+			info.element.parentElement?.classList.contains('posCatalog_active')
+		);
+		const upcoming = currentIndex >= 0 ? chapters[currentIndex + 1] : undefined;
+		if (!upcoming || !isChapterAllowedByScope(upcoming, activeScope)) {
+			const content = '已到达章节边界限制（即将进入超出范围章节），已自动停止。';
+			$message.success({ content, duration: 0 });
+			$console.info(content);
+			void reportAgentRuntimeState({ scope_completed: true, scope_reason: 'chapter_boundary_reached' });
+			return;
+		}
 	}
 
 	// 自动下一章（包含自动下一章的算法）
@@ -2144,7 +2401,16 @@ function searchJob(opts: typeof CXProject.scripts.study.cfg, searchedJobs: Job[]
 									}播放 : ` + jobName;
 								$message.info({ content: msg });
 								$console.log(msg);
-								return JobRunner.media(opts, win.document);
+								return JobRunner.media(
+									{
+										...opts,
+										frame: root,
+										attachment,
+										workType: work_type,
+										jobName
+									},
+									win.document
+								);
 							};
 						}
 					}
@@ -2270,10 +2536,15 @@ const JobRunner = {
 			playbackRate: number;
 			volume: number;
 			videoQuizStrategy: VideoQuizStrategy;
+			restudy?: boolean;
+			frame?: HTMLIFrameElement;
+			attachment?: Attachment;
+			workType?: string;
+			jobName?: string;
 		},
 		doc: Document
 	) {
-		const { playbackRate = 1, volume = 0 } = setting;
+		const { playbackRate = 1, volume = 0, frame, attachment, workType, jobName = '视频任务' } = setting;
 
 		const media = await waitForMedia({ root: doc });
 
@@ -2281,8 +2552,9 @@ const JobRunner = {
 		const { videojs } = domSearch({ videojs: '#video,#audio' }, doc);
 
 		if (!videojs || !media) {
-			$console.error('视频检测不到，请尝试刷新或者手动切换下一章。');
-			return;
+			const msg = '视频检测不到，请尝试刷新或者手动切换下一章。';
+			$console.error(msg);
+			throw new Error(msg);
 		}
 
 		state.study.videojs = videojs;
@@ -2292,85 +2564,274 @@ const JobRunner = {
 		// 固定视频进度
 		fixedVideoProgress();
 
-		// 随机作答视频内题目
-		if (setting.videoQuizStrategy === 'random') {
-			const loop = async () => {
-				const submitBtn = () => doc.querySelector<HTMLElement>('#videoquiz-submit');
-				if (submitBtn()) {
-					const list = Array.from(doc.querySelectorAll<HTMLElement>('.ans-videoquiz-opt label'));
-					const answer = list[Math.floor(Math.random() * list.length)];
-					answer?.click();
-					submitBtn()?.click();
-					await $.sleep(3000);
-					// 隐藏视频内题目元素
-					const container = doc.querySelector<HTMLElement>('#video .ans-videoquiz');
-					const components = Array.from(doc.querySelectorAll<HTMLElement>('.x-component-default'));
-					if (container) {
-						container.remove();
-					}
-					if (components.length) {
-						for (const com of components) {
-							com.style.display = 'none';
+		let mediaSettled = false;
+		let handlingVideoQuiz = false;
+		let videoQuizBlocked = false;
+		let videoQuizPauseWarned = false;
+
+		const solveVideoQuizWithAgent = async (): Promise<boolean> => {
+			const titleEl = doc.querySelector<HTMLElement>('.ans-videoquiz-title');
+			const optLabels = Array.from(doc.querySelectorAll<HTMLElement>('.ans-videoquiz-opt label'));
+			if (!titleEl || optLabels.length === 0) {
+				return false;
+			}
+			const titleRes = extractTextWithImages(titleEl);
+			const optTexts: string[] = [];
+			const optImages: string[] = [];
+			for (const lbl of optLabels) {
+				const extracted = extractTextWithImages(lbl);
+				optTexts.push(extracted.text.replace(/\s+/g, ' ').trim());
+				optImages.push(...extracted.images);
+			}
+			const hasCheckbox = Boolean(doc.querySelector('.ans-videoquiz-opt input[type="checkbox"]'));
+			const quizType: 'single' | 'multiple' | 'judgement' = hasCheckbox
+				? 'multiple'
+				: /判断/.test(titleRes.text) ||
+				  (optTexts.length === 2 &&
+						optTexts.every((t) => /^(正确|错误|对|错|true|false|√|×)$/i.test(t)))
+				? 'judgement'
+				: 'single';
+
+			const { env, imageUrls } = await buildAnswererEnv({
+				type: quizType,
+				title: titleRes.text.trim(),
+				options: optTexts.join('\n'),
+				titleImages: titleRes.images,
+				optionsImages: optImages,
+				enableImageOptimize: CommonProject.scripts.settings.cfg.imageOptimize
+			});
+			const searchInfos = await requestAgentAnswer(env, {
+				page_url: typeof location !== 'undefined' ? location.href : '',
+				page_title: typeof document !== 'undefined' ? document.title : ''
+			});
+			if (imageUrls.length) {
+				for (const info of searchInfos) {
+					for (const res of info.results) {
+						if (res.answer && res.answer.includes('[图片')) {
+							res.answer = res.answer.replace(/\[图片(\d+)\]/g, (m, n) => imageUrls[Number(n) - 1] ?? m);
 						}
 					}
 				}
-				await $.sleep(3000);
-				await loop();
+			}
+
+			const resolver = createDefaultQuestionResolver({
+				root: doc.querySelector<HTMLElement>('#video .ans-videoquiz') || doc.body,
+				elements: { title: [titleEl], options: optLabels },
+				searchInfos,
+				type: quizType,
+				answerSeparators: CommonProject.scripts.settings.cfg.answerSeparators
+					.split(',')
+					.map((s) => s.trim())
+					.filter(Boolean)
+			})[quizType];
+
+			const resolved = await resolver(searchInfos, optLabels, (type, _answer, option) => {
+				if (type === 'single' || type === 'multiple' || type === 'judgement') {
+					const input = option.querySelector<HTMLInputElement>('input');
+					if (input && !input.checked) {
+						option.click();
+					} else if (!input) {
+						option.click();
+					}
+				}
+			});
+			if (!resolved?.finish) {
+				return false;
+			}
+			doc.querySelector<HTMLElement>('#videoquiz-submit')?.click();
+			await $.sleep(2500);
+			const remainingSubmit = doc.querySelector<HTMLElement>('#videoquiz-submit');
+			return !remainingSubmit || remainingSubmit.offsetParent === null;
+		};
+
+		// 视频内题目处理循环（默认由 AI Agent 解答；失败或 pause 模式则暂停并保留题目）
+		if (setting.videoQuizStrategy !== 'ignore') {
+			const loop = async () => {
+				while (!mediaSettled) {
+					const submitBtn = doc.querySelector<HTMLElement>('#videoquiz-submit');
+					if (submitBtn && submitBtn.offsetParent !== null) {
+						if (setting.videoQuizStrategy === 'random') {
+							const list = Array.from(doc.querySelectorAll<HTMLElement>('.ans-videoquiz-opt label'));
+							const answer = list[Math.floor(Math.random() * list.length)];
+							answer?.click();
+							submitBtn.click();
+							await $.sleep(3000);
+						} else if (setting.videoQuizStrategy === 'agent' && isAgentAnswerEnabled()) {
+							if (!videoQuizBlocked) {
+								handlingVideoQuiz = true;
+								media.pause();
+								const ok = await solveVideoQuizWithAgent().catch(() => false);
+								handlingVideoQuiz = false;
+								if (!ok) {
+									videoQuizBlocked = true;
+									const warnMsg = '视频内题目未能自动通过，已暂停并保留题目等待核实。';
+									$message.warn({ content: warnMsg, duration: 0 });
+									$console.warn(warnMsg);
+									void reportAgentRuntimeState({ video_quiz_status: 'blocked_needs_review', job_name: jobName });
+								}
+							}
+						} else {
+							videoQuizBlocked = true;
+							media.pause();
+							if (!videoQuizPauseWarned) {
+								videoQuizPauseWarned = true;
+								const pauseMsg = '检测到视频内弹题，已暂停随机提交并等待处理。';
+								$message.warn({ content: pauseMsg, duration: 0 });
+								$console.warn(pauseMsg);
+								void reportAgentRuntimeState({ video_quiz_status: 'paused_waiting', job_name: jobName });
+							}
+						}
+					} else if (videoQuizBlocked) {
+						videoQuizBlocked = false;
+						videoQuizPauseWarned = false;
+						if (!isAgentStudyPaused() && media.paused && !media.ended) {
+							void playMedia(() => media.play());
+						}
+					}
+					await $.sleep(3000);
+				}
 			};
-			loop();
+			void loop();
 		}
 
 		/**
 		 * 视频播放
 		 */
 		return new Promise<void>((resolve, reject) => {
-			// 检测视频
-			const reloadInterval = setInterval(() => {
+			let settled = false;
+			let recoveryAttempts = 0;
+			let recovering = false;
+			let lastValidTime = media.currentTime || 0;
+			let reloadInterval: ReturnType<typeof setInterval> | undefined;
+
+			const onTimeUpdate = () => {
+				if (!media.paused && Number.isFinite(media.currentTime) && media.currentTime > lastValidTime) {
+					lastValidTime = media.currentTime;
+				}
+			};
+
+			const cleanup = () => {
+				settled = true;
+				mediaSettled = true;
+				if (reloadInterval !== undefined) {
+					clearInterval(reloadInterval);
+					reloadInterval = undefined;
+				}
+				media.removeEventListener('pause', playFunction);
+				media.removeEventListener('timeupdate', onTimeUpdate);
+				media.removeEventListener('ended', onEnded);
+			};
+
+			const failJob = (errorMsg: string) => {
+				if (settled) return;
+				cleanup();
+				void reportAgentRuntimeState({ last_error: errorMsg, failed_job: jobName });
+				reject(new Error(errorMsg));
+			};
+
+			// 检测视频加载错误：先尝试恢复重试，失败后向调用方 reject（不伪装成功）
+			reloadInterval = setInterval(() => {
+				if (settled || recovering) return;
 				const errorDiv = $qs(doc, '.vjs-modal-dialog-content');
 				if (
 					['视频文件损坏', '网络错误导致视频下载中途失败', '视频因格式不支持', '网络的问题无法加载'].some((s) =>
 						errorDiv?.innerText.includes(s)
 					)
 				) {
-					$console.error('检测到视频加载失败，即将跳过视频。');
-					$message.error('检测到视频加载失败，即将跳过视频。');
-					setTimeout(resolve, 3000);
+					if (isAttachmentCompletedOnPlatform(frame, attachment) === true) {
+						cleanup();
+						resolve();
+						return;
+					}
+					if (recoveryAttempts < 2) {
+						recoveryAttempts++;
+						recovering = true;
+						const retryMsg = `检测到视频加载异常，正在尝试第 ${recoveryAttempts}/2 次恢复 (${jobName})...`;
+						$console.warn(retryMsg);
+						$message.warn({ content: retryMsg, duration: 5 });
+						setTimeout(() => {
+							if (settled) return;
+							try {
+								media.load();
+								if (lastValidTime > 1) {
+									media.currentTime = lastValidTime;
+								}
+								void playMedia(() => media.play()).then(() => {
+									media.playbackRate = playbackRate;
+								});
+							} catch {
+								// ignore reload error; next poll checks dialog state
+							}
+							recovering = false;
+						}, 4000);
+						return;
+					}
+					const errMsg = `视频加载失败（重试后仍异常）: ${errorDiv?.innerText.trim() || jobName}`;
+					$console.error(errMsg);
+					$message.error({ content: errMsg, duration: 0 });
+					failJob(errMsg);
 				}
 			}, 3000);
 
 			const playFunction = async () => {
+				if (settled || isAgentStudyPaused() || handlingVideoQuiz || videoQuizBlocked) {
+					return;
+				}
 				// 这里先判断，再检测，否则后续添加多个 await 会导致视频启动等待时间过长，导致用户误认为脚本失效
 				if (hasFaceRecognition()) await waitForFaceRecognition();
 				if (hasNewFaceRecognition()) await waitForNewFaceRecognition();
-				if (media.ended === false) {
+				if (!settled && media.ended === false && !isAgentStudyPaused() && !handlingVideoQuiz && !videoQuizBlocked) {
 					await $.sleep(1000);
-					media.play();
-					media.playbackRate = playbackRate;
+					if (!settled && !isAgentStudyPaused() && !handlingVideoQuiz && !videoQuizBlocked) {
+						void playMedia(() => media.play());
+						media.playbackRate = playbackRate;
+					}
 				}
 			};
 
-			media.addEventListener('pause', playFunction);
-
-			media.addEventListener('ended', () => {
-				media.removeEventListener('pause', playFunction);
+			const onEnded = async () => {
+				if (settled) return;
+				if (workType === 'job') {
+					const deadline = Date.now() + 8000;
+					while (Date.now() < deadline) {
+						const platformDone = isAttachmentCompletedOnPlatform(frame, attachment);
+						if (platformDone === true || platformDone === 'unknown') {
+							$console.log('视频播放完毕');
+							cleanup();
+							resolve();
+							return;
+						}
+						await $.sleep(1000);
+					}
+					if (isAttachmentCompletedOnPlatform(frame, attachment) === false) {
+						failJob(`视频播放结束但平台未确认任务点完成: ${jobName}`);
+						return;
+					}
+				}
 				$console.log('视频播放完毕');
-				clearInterval(reloadInterval);
+				cleanup();
 				resolve();
-			});
+			};
+
+			media.addEventListener('timeupdate', onTimeUpdate);
+			media.addEventListener('pause', playFunction);
+			media.addEventListener('ended', onEnded);
 
 			$console.log('视频开始播放');
 			media.volume = volume;
 
-			// 重置视频进度
-			media.currentTime = 0;
+			if (shouldResetMediaCurrentTime({ restudy: setting.restudy, currentTime: media.currentTime, duration: media.duration })) {
+				media.currentTime = 0;
+			}
 
 			// 使用 setTimeout 解决 The play() request was interrupted by a call to pause() 问题
 			setTimeout(() => {
+				if (settled || isAgentStudyPaused()) return;
 				playMedia(() => media.play())
 					.then(() => {
 						media.playbackRate = playbackRate;
 					})
-					.catch(reject);
+					.catch((err) => failJob(err instanceof Error ? err.message : String(err)));
 			}, 200);
 		});
 	},

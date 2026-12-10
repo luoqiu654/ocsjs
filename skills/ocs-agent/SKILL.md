@@ -14,19 +14,26 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
 | `launch_browser` | `profile`（默认 `"default"`），`bypass_proxy`（默认 `true`） | 启动 D 盘托管 Chromium，挂载解压版 ScriptCat 与持久化 `userDataDir` |
 | `open_course` | `url` | 在托管浏览器中打开网课网址或本地脚本安装地址 |
 | `take_screenshot` | `full_page`（默认 `false`） | 截图并返回落盘路径及图像内容，用于判断登录页、验证码或异常弹窗 |
-| `wait_for_human_login` | `timeout_sec`（默认 `180`），`target_url_contains?` | 暂停并等待用户手动扫码/登录/验证，页面跳转后自动恢复 |
-| `wait_for_question` | `timeout_sec`（默认 `45`） | 阻塞等待 OCS 脚本推送待答题目；超时返回 `{ "status": "idle" }` |
-| `submit_answer` | `task_id`，`answer`，`note?` | 向 Bridge 提交标准格式答案，供 OCS 短轮询取走并自动填答 |
-| `get_session_status` | 无 | 查询 Bridge 队列、浏览器当前页面信息及构建产物就绪状态 |
+| `wait_for_human_login` | `timeout_sec`（默认 `180`），`target_url_contains?` | 暂停并等待用户手动扫码/登录/验证，限定同站点跳转并校验登录态 |
+| `wait_for_question` | `timeout_sec`（默认 `45`） | 阻塞等待 OCS 脚本推送待答题目；返回含 `claim_token`；超时返回 `{ "status": "idle" }` |
+| `submit_answer` | `task_id`，`answer`，`note?`，`claim_token?` | 向 Bridge 提交标准格式答案，供 OCS 短轮询取走并自动填答 |
+| `pause_study` | `reason?`，`close_browser?`（默认 `false`） | 立即暂停浏览器音视频与自动跳章逻辑，并可选关闭浏览器 |
+| `resume_study` | 无 | 解除暂停状态，恢复自动学习与音视频播放 |
+| `set_study_scope` | `max_major_chapter?`，`chapter_prefix?`，`current_section_only?`，`max_sections?`，`clear?` | 限定自动学习/跳章边界（如仅完成第一章 `max_major_chapter=1`） |
+| `close_browser` | 无 | 关闭当前托管 Chromium 浏览器实例并释放 profile 锁 |
+| `get_session_status` | 无 | 查询 Bridge 队列、控制状态、脚本真实注册/允许状态、心跳与运行时异常 |
 
 ## 2. 启动与首次脚本安装流程
 
-1. 调用 `launch_browser(profile="default", bypass_proxy=true)` 启动 D 盘托管浏览器（强制绕过本机回环代理与系统代理，避免异地风控与 `127.0.0.1` 劫持）。
-2. 如为全新 `profile` 或首次使用，先调用 `get_session_status()` 确认 `userscript_ready === true`，然后调用 `open_course("http://127.0.0.1:18432/ocs-agent.user.js")` 引导用户在 ScriptCat 中点击安装魔改 OCS 脚本；安装后脚本会持久化保存在对应 `profile` 中，后续启动无需重复安装。
-   - **Chrome 138+（Chromium 145）首次配置提示**：若 ScriptCat 弹出“允许用户脚本 / Allow User Scripts”引导页，请用户在 `chrome://extensions` 中为 ScriptCat 开启一次「允许用户脚本」开关，该状态同样持久化保存在 `.runtime/profiles/<profile>` 中。
-3. 调用 `open_course(url)` 打开目标网课平台。
-4. 调用 `take_screenshot()` 检查当前画面：
-   - 若停留在登录页、扫码页或认证页，明确提示用户：“请在弹出的浏览器窗口中完成登录”，随后调用 `wait_for_human_login(timeout_sec=180)` 等待登录跳转完成。
+1. 调用 `launch_browser(profile="default", bypass_proxy=true)` 启动 D 盘托管浏览器（强制绕过本机回环代理与系统代理，避免异地风控与 `127.0.0.1` 劫持；若默认端口被其他实例占用将自动切换可用本地端口，并通过一次性 Bootstrap 握手注入凭证）。
+2. 调用 `get_session_status()` 核查真实状态字段：
+   - 仅当 `userscript_ready === true`（`userscript_build_exists`、`allow_user_scripts_enabled`、`ocs_registered`、`ocs_v1_1_bootstrap_capable` 与 `heartbeat.received` 均满足）时表示脚本真正可用。
+   - 若 `userscript_ready_reason` 为 `allow_user_scripts_disabled`：提示用户在 `chrome://extensions` 中为 ScriptCat 开启一次「允许用户脚本 / Allow User Scripts」。
+   - 若为 `userscript_not_installed` 或 `userscript_outdated_reinstall_required`：调用 `open_course(bridge.url + "/ocs-agent.user.js")` 引导用户在 ScriptCat 中安装/更新 V1.1 魔改脚本。
+3. 若用户指定了学习范围（例如“只完成第一章”或“只看当前小节”），**必须**在进入自动学习前调用 `set_study_scope(...)`（例如 `set_study_scope(max_major_chapter=1)`）。
+4. 调用 `open_course(url)` 打开目标网课平台。
+5. 调用 `take_screenshot()` 检查当前画面：
+   - 若停留在登录页、扫码页或认证页，明确提示用户：“请在弹出的浏览器窗口中完成登录”，随后调用 `wait_for_human_login(timeout_sec=180, target_url_contains=...)`（如已知目标课程 URL 片段建议传入 `target_url_contains`）等待同站点认证跳转完成。
    - 若已处于课程列表或播放界面，提醒用户确认进入目标课程/章节（如尚未进入），即可进入自动值守循环。
 
 ## 3. 后台刷课与自动化答题值守循环
@@ -39,7 +46,7 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
      & 'C:\Tools\uv\bin\uv.exe' run python -c "..."
      ```
    - **专业课冷门题**：如用户指定了本地课件/资料目录，优先检索本地资料核实后再作答。
-   - 核对题型 `type` 与选项 `options`，严格按第 4 节格式规范调用 `submit_answer(task_id, answer, note)`。
+   - 核对题型 `type` 与选项 `options`，严格按第 4 节格式规范调用 `submit_answer(task_id, answer, note, claim_token)`（建议透传 `claim_token` 以校验租约归属）。
 3. **极简进度输出**：
    - 每提交一题，在对话中仅输出单行极简进度，例如：
      `✓ [single] <task_id> 已提交`
@@ -57,9 +64,10 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
 
 ## 5. 周期巡检、异常处置与会话轮换
 
-1. **周期巡检**：每连续收到 **3 次** `{"status": "idle"}`（约 2 分钟无新题），调用一次 `get_session_status()` 与 `take_screenshot()` 检查浏览器页面是否仍在正常学习。
-2. **异常处置**：
-   - 遇到普通网络波动、视频加载卡死或页面偶发白屏，可提示状态并重新导航或刷新恢复。
+1. **周期巡检**：每连续收到 **3 次** `{"status": "idle"}`（约 2 分钟无新题），调用一次 `get_session_status()` 与 `take_screenshot()` 检查浏览器页面与 `runtime_state` 是否正常（若 `runtime_state.scope_completed === true`，确认已按章节边界停止并向用户汇报；若存在 `runtime_state.last_error` 或 `video_quiz_status === "blocked_needs_review"`，立即暂停并提示用户）。
+2. **异常处置与任务暂停**：
+   - 用户要求暂停、停止或达到指定章节边界时，**必须**调用 `pause_study(reason=..., close_browser=...)`（或 `close_browser()`）立即停止浏览器播放与后台跳章，禁止仅停止对话轮询而放任浏览器在后台继续刷课。
+   - 遇到普通网络波动、视频加载卡死或页面偶发白屏，可提示状态并重新导航或刷新恢复；不得将加载失败的任务视为完成。
    - 遇到 **人脸识别、短信验证码、滑块/点选强人机验证、账号踢出登录**，**立即暂停循环**，明确通知用户人工介入，并在用户处理后重新核对截图或调用 `wait_for_human_login`。
    - **严禁**尝试绕过或自动破解任何 CAPTCHA / 人机验证。
 3. **上下文窗口防爆**：单个会话每累计完成 **25 题** 或完成一个完整大章节后，主动提示用户新开会话继续值守（持久化 `profile` 会自动保留登录态与已装脚本）。
