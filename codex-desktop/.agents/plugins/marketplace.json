@@ -1,0 +1,5 @@
+{
+  "name": "ocs-agent-local",
+  "interface": { "displayName": "OCS Agent Local" },
+  "plugins": [{ "name": "ocs-agent", "source": { "source": "local", "path": "./plugins/ocs-agent" }, "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" }, "category": "Developer Tools" }]
+}

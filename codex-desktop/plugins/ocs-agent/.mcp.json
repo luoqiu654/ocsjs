@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ocs-agent": {
+      "command": "node",
+      "args": ["packages/mcp-host/dist/index.js"],
+      "env": { "OCS_AGENT_PORT": "18432" },
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 240
+    }
+  }
+}

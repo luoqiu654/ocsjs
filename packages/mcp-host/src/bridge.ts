@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import {
 	BRIDGE_HOST,
+	RUNTIME_DIR,
 	TMP_IMAGES_DIR,
 	ensureRuntimeDirs,
 	getBridgePort,
@@ -38,6 +39,7 @@ export interface HeartbeatState {
 export interface BridgeTask {
 	task_id: string;
 	status: TaskStatus;
+	generation: number;
 	title: string;
 	options: string;
 	type: string;
@@ -176,14 +178,10 @@ export class OcsBridge {
 		};
 	}
 
-	setControlState(patch: {
-		paused?: boolean;
-		pause_reason?: string;
-		scope?: StudyScope | null;
-	}): StudyControlState {
+	setControlState(patch: { paused?: boolean; pause_reason?: string; scope?: StudyScope | null }): StudyControlState {
 		const next: StudyControlState = {
 			paused: patch.paused ?? this.controlState.paused,
-			updated_at: Date.now()
+			updated_at: Math.max(Date.now(), this.controlState.updated_at + 1)
 		};
 		if (patch.paused === false) {
 			// Clear stale pause reason on resume
@@ -202,11 +200,59 @@ export class OcsBridge {
 		}
 
 		this.controlState = next;
+		if (next.paused || patch.scope !== undefined) this.resetTasks('control_changed');
 		return this.getControlState();
 	}
 
+	private activeChapter = '';
+	private generation = 0;
+	private readonly events: { at: number; event: string; id: string }[] = [];
+	log(event: string, id = '') {
+		const row = { at: Date.now(), event, id };
+		this.events.push(row);
+		try {
+			const file = path.join(RUNTIME_DIR, 'execution-' + process.pid + '.jsonl');
+			if (fs.existsSync(file) && fs.statSync(file).size > 2_000_000) fs.renameSync(file, file + '.old');
+			fs.appendFileSync(file, JSON.stringify(row) + '\n');
+		} catch {
+			this.runtimeState.log_error = true;
+		}
+		if (this.events.length > 500) this.events.shift();
+	}
+	history() {
+		return this.events.slice();
+	}
+	resetTasks(reason: string) {
+		this.generation++;
+		for (const task of this.tasks.values()) if (task.status === 'pending') this.cancelTask(task.task_id, reason);
+		for (const w of this.waiters.splice(0)) {
+			clearTimeout(w.timer);
+			w.resolve(null);
+		}
+		this.runtimeState = {};
+		this.log(reason);
+	}
+	navigate(url: string, force = false) {
+		const key = this.chapter(url);
+		if (force || key !== this.activeChapter) {
+			this.resetTasks('navigation');
+			this.activeChapter = key;
+			this.heartbeatState.received = false;
+		}
+	}
+	private chapter(url: string) {
+		try {
+			const p = new URL(url).searchParams;
+			const id = p.get('chapterId') || p.get('knowledgeid');
+			return id ? [p.get('courseId') || p.get('courseid'), p.get('clazzid'), id].join('/') : '';
+		} catch {
+			return '';
+		}
+	}
+
 	getHeartbeat(): HeartbeatState {
-		return { ...this.heartbeatState };
+		const h = this.heartbeatState;
+		return { ...h, received: h.received && Date.now() - (h.last_seen_at || 0) < 30000 };
 	}
 
 	getRuntimeState(): Record<string, unknown> {
@@ -295,6 +341,7 @@ export class OcsBridge {
 		const now = Date.now();
 		this.sweepExpiredTasks(now);
 
+		if (this.controlState.paused) return null;
 		const nextPending = this.pickPendingTask(now);
 		if (nextPending) {
 			return this.claimTask(nextPending, now);
@@ -316,12 +363,7 @@ export class OcsBridge {
 		});
 	}
 
-	submitAnswer(
-		taskId: string,
-		answer: string,
-		note?: string,
-		claimToken?: string
-	): { ok: true; task_id: string } {
+	submitAnswer(taskId: string, answer: string, note?: string, claimToken?: string): { ok: true; task_id: string } {
 		const now = Date.now();
 		this.sweepExpiredTasks(now);
 
@@ -332,12 +374,15 @@ export class OcsBridge {
 		if (task.status !== 'pending') {
 			throw new Error(`Task ${taskId} is no longer pending (current status: ${task.status})`);
 		}
-		if (claimToken !== undefined && task.claim_token && claimToken !== task.claim_token) {
+		if (this.controlState.paused || !task.claim_token || now >= (task.lease_expires_at || 0))
+			throw new Error('Inactive lease');
+		if (claimToken !== task.claim_token) {
 			throw new Error(`Lease token mismatch for task ${taskId}`);
 		}
 
 		this.clearLeaseTimer(taskId);
 		task.status = 'done';
+		this.log('answer_received', taskId);
 		task.answer = answer;
 		if (note !== undefined) {
 			task.note = note;
@@ -358,6 +403,7 @@ export class OcsBridge {
 		if (task.status === 'pending') {
 			this.clearLeaseTimer(taskId);
 			task.status = 'cancelled';
+			this.log(reason === 'skipped' ? 'skipped' : 'cancelled', taskId);
 			task.note = reason;
 			task.updated_at = Date.now();
 			this.deleteTaskImages(task);
@@ -400,6 +446,7 @@ export class OcsBridge {
 			if (expiredByLifetime || expiredByAbandonedPoll) {
 				this.clearLeaseTimer(task.task_id);
 				task.status = 'cancelled';
+				this.log('expired', task.task_id);
 				task.note = expiredByLifetime ? 'task_timeout_expired' : 'client_poll_abandoned';
 				task.updated_at = now;
 				this.deleteTaskImages(task);
@@ -426,13 +473,19 @@ export class OcsBridge {
 		task.lease_expires_at = leaseExpiresAt;
 		task.claim_token = crypto.randomUUID();
 		task.claim_count += 1;
+		this.log('claimed', task.task_id);
 
 		const delayMs = Math.max(10, leaseExpiresAt - now);
 		const timer = setTimeout(() => {
 			this.leaseTimers.delete(task.task_id);
 			const currentTime = Date.now();
 			this.sweepExpiredTasks(currentTime);
-			if (task.status === 'pending' && currentTime < task.expires_at && this.waiters.length > 0) {
+			if (
+				!this.controlState.paused &&
+				task.status === 'pending' &&
+				currentTime < task.expires_at &&
+				this.waiters.length > 0
+			) {
 				const waiter = this.waiters.shift()!;
 				clearTimeout(waiter.timer);
 				waiter.resolve(this.claimTask(task, currentTime));
@@ -565,11 +618,17 @@ export class OcsBridge {
 
 			if (req.method === 'POST' && pathname === '/api/heartbeat') {
 				const payload = await this.parseJsonBody(req);
+				if (this.activeChapter && this.chapter(payload.page_url) !== this.activeChapter) {
+					this.sendJson(res, 200, { ok: false, control: this.getControlState() });
+					return;
+				}
 				this.heartbeatState = {
 					received: true,
 					last_seen_at: Date.now(),
-					script_version: typeof payload.script_version === 'string' ? payload.script_version : this.heartbeatState.script_version,
-					script_handler: typeof payload.script_handler === 'string' ? payload.script_handler : this.heartbeatState.script_handler,
+					script_version:
+						typeof payload.script_version === 'string' ? payload.script_version : this.heartbeatState.script_version,
+					script_handler:
+						typeof payload.script_handler === 'string' ? payload.script_handler : this.heartbeatState.script_handler,
 					page_url: typeof payload.page_url === 'string' ? payload.page_url : this.heartbeatState.page_url
 				};
 				if (payload.runtime_state && typeof payload.runtime_state === 'object') {
@@ -596,6 +655,13 @@ export class OcsBridge {
 
 			if (req.method === 'POST' && pathname === '/api/runtime-state') {
 				const payload = await this.parseJsonBody(req);
+				if (
+					this.activeChapter &&
+					this.chapter(payload.page_url) &&
+					this.chapter(payload.page_url) !== this.activeChapter
+				)
+					throw new HttpError(409, 'Stale state');
+				delete payload.page_url;
 				this.runtimeState = {
 					...this.runtimeState,
 					...payload,
@@ -609,7 +675,14 @@ export class OcsBridge {
 			}
 
 			if (req.method === 'POST' && pathname === '/api/tasks') {
+				const generation = this.generation;
 				const payload = await this.parseJsonBody(req);
+				if (
+					generation !== this.generation ||
+					this.controlState.paused ||
+					(this.activeChapter && this.chapter(payload.page_url) !== this.activeChapter)
+				)
+					throw new HttpError(409, 'Inactive chapter or paused');
 
 				if (!payload || typeof payload.title !== 'string' || payload.title.trim() === '') {
 					throw new HttpError(400, 'Field "title" must be a non-empty string');
@@ -625,6 +698,7 @@ export class OcsBridge {
 				const now = Date.now();
 				const task: BridgeTask = {
 					task_id: taskId,
+					generation: this.generation,
 					status: 'pending',
 					title: payload.title,
 					options: typeof payload.options === 'string' ? payload.options : '',
@@ -642,6 +716,7 @@ export class OcsBridge {
 				};
 
 				this.tasks.set(taskId, task);
+				this.log('queued', taskId);
 
 				if (this.waiters.length > 0) {
 					const waiter = this.waiters.shift()!;
@@ -683,6 +758,10 @@ export class OcsBridge {
 					return;
 				}
 				task.last_polled_at = now;
+				if (this.controlState.paused || task.generation !== this.generation) {
+					this.sendJson(res, 200, { status: 'cancelled', note: 'paused' });
+					return;
+				}
 				const responseBody: Record<string, unknown> = { status: task.status };
 				if (task.answer !== undefined) responseBody.answer = task.answer;
 				if (task.note !== undefined) responseBody.note = task.note;

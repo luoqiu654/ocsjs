@@ -67,6 +67,7 @@ function applyControlState(control?: AgentControlState): void {
 	if (!control || typeof control !== 'object') {
 		return;
 	}
+	if ((control.updated_at || 0) < (cachedAgentControl.updated_at || 0)) return;
 	cachedAgentControl = {
 		paused: Boolean(control.paused),
 		pause_reason: control.pause_reason,
@@ -77,6 +78,7 @@ function applyControlState(control?: AgentControlState): void {
 
 export function isAgentStudyPaused(): boolean {
 	const g = globalThis as any;
+	if (typeof document !== 'undefined' && document.documentElement?.dataset.ocsPaused === '1') return true;
 	if (g.__OCS_AGENT_PAUSED__ === true) {
 		return true;
 	}
@@ -223,7 +225,7 @@ export async function reportAgentRuntimeState(state: Record<string, any>): Promi
 				'Content-Type': 'application/json',
 				'X-OCS-Agent-Token': token
 			},
-			data: state,
+			data: { ...state, page_url: location.href },
 			timeoutMs: 5000
 		});
 		if (res.status >= 200 && res.status < 300) {
@@ -338,98 +340,111 @@ export async function requestAgentAnswer(
 		];
 	}
 
-	const pollTimeoutMs = timingOpts?.pollTimeoutMs ?? 180000;
-	const pollIntervalMs = timingOpts?.pollIntervalMs ?? 2000;
-	const deadline = Date.now() + pollTimeoutMs;
-	let consecutiveErrors = 0;
+	const source = typeof location === 'undefined' ? undefined : location.href;
+	const cancelOnLeave = () => {
+		void cancelAgentTask(baseUrl, taskId, 'page_left', token);
+	};
+	if (typeof window !== 'undefined') window.addEventListener('pagehide', cancelOnLeave, { once: true });
+	try {
+		const pollTimeoutMs = timingOpts?.pollTimeoutMs ?? 180000;
+		const pollIntervalMs = timingOpts?.pollIntervalMs ?? 2000;
+		const deadline = Date.now() + pollTimeoutMs;
+		let consecutiveErrors = 0;
 
-	while (Date.now() < deadline) {
-		await $.sleep(Math.min(pollIntervalMs, Math.max(50, deadline - Date.now())));
-		try {
-			const pollRes = await bridgeHttpRequest(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}`, {
-				method: 'get',
-				headers: authHeaders
-			});
-			consecutiveErrors = 0;
-			if (pollRes.status === 404) {
-				return [
-					{
-						name: 'OCS Agent',
-						homepage: baseUrl,
-						results: [],
-						error: `Agent 任务不存在 (${taskId})`
-					}
-				];
-			}
-			if (pollRes.status < 200 || pollRes.status >= 300) {
-				continue;
-			}
-			const data = JSON.parse(pollRes.responseText || '{}');
-			if (data.status === 'done') {
-				const answer = typeof data.answer === 'string' ? data.answer.trim() : '';
-				if (!answer) {
+		while (Date.now() < deadline) {
+			await $.sleep(Math.min(pollIntervalMs, Math.max(50, deadline - Date.now())));
+			try {
+				if (source && (location.href !== source || isAgentStudyPaused())) {
+					cancelOnLeave();
+					return [{ name: 'OCS Agent', homepage: '', results: [], error: 'inactive_page' }];
+				}
+				const pollRes = await bridgeHttpRequest(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}`, {
+					method: 'get',
+					headers: authHeaders
+				});
+				consecutiveErrors = 0;
+				if (pollRes.status === 404) {
 					return [
 						{
 							name: 'OCS Agent',
 							homepage: baseUrl,
 							results: [],
-							error: data.note || 'Agent 返回空答案'
+							error: `Agent 任务不存在 (${taskId})`
 						}
 					];
 				}
-				return [
-					{
-						name: 'OCS Agent',
-						homepage: baseUrl,
-						results: [
+				if (pollRes.status < 200 || pollRes.status >= 300) {
+					continue;
+				}
+				const data = JSON.parse(pollRes.responseText || '{}');
+				if (data.status === 'done') {
+					const answer = typeof data.answer === 'string' ? data.answer.trim() : '';
+					if (!answer) {
+						return [
 							{
-								question: env.title,
-								answer,
-								extra_data: {
-									ai: true,
-									task_id: taskId,
-									...(data.note ? { note: data.note } : {})
-								}
+								name: 'OCS Agent',
+								homepage: baseUrl,
+								results: [],
+								error: data.note || 'Agent 返回空答案'
 							}
-						]
+						];
 					}
-				];
-			}
-			if (data.status === 'error' || data.status === 'cancelled') {
-				return [
-					{
-						name: 'OCS Agent',
-						homepage: baseUrl,
-						results: [],
-						error: data.note || (data.status === 'cancelled' ? 'Agent 任务已取消' : 'Agent 答题失败')
-					}
-				];
-			}
-		} catch (err: any) {
-			consecutiveErrors++;
-			if (consecutiveErrors > 3) {
-				await cancelAgentTask(baseUrl, taskId, 'poll_error_aborted', token);
-				return [
-					{
-						name: 'OCS Agent',
-						homepage: baseUrl,
-						results: [],
-						error: `轮询 Agent 答案失败：${err?.message || String(err)}`
-					}
-				];
+					return [
+						{
+							name: 'OCS Agent',
+							homepage: baseUrl,
+							results: [
+								{
+									question: env.title,
+									answer,
+									extra_data: {
+										ai: true,
+										task_id: taskId,
+										...(data.note ? { note: data.note } : {})
+									}
+								}
+							]
+						}
+					];
+				}
+				if (data.status === 'error' || data.status === 'cancelled') {
+					return [
+						{
+							name: 'OCS Agent',
+							homepage: baseUrl,
+							results: [],
+							error: data.note || (data.status === 'cancelled' ? 'Agent 任务已取消' : 'Agent 答题失败')
+						}
+					];
+				}
+			} catch (err: any) {
+				consecutiveErrors++;
+				if (consecutiveErrors > 3) {
+					await cancelAgentTask(baseUrl, taskId, 'poll_error_aborted', token);
+					return [
+						{
+							name: 'OCS Agent',
+							homepage: baseUrl,
+							results: [],
+							error: `轮询 Agent 答案失败：${err?.message || String(err)}`
+						}
+					];
+				}
 			}
 		}
-	}
 
-	await cancelAgentTask(baseUrl, taskId, 'poll_timeout_180s', token);
-	return [
-		{
-			name: 'OCS Agent',
-			homepage: baseUrl,
-			results: [],
-			error: `等待 Agent 答题超时（${Math.round(pollTimeoutMs / 1000)}s）`
-		}
-	];
+		await cancelAgentTask(baseUrl, taskId, 'poll_timeout_180s', token);
+		return [
+			{
+				name: 'OCS Agent',
+				homepage: baseUrl,
+				results: [],
+				error: `等待 Agent 答题超时（${Math.round(pollTimeoutMs / 1000)}s）`
+			}
+		];
+	} finally {
+		if (typeof window !== 'undefined') window.removeEventListener('pagehide', cancelOnLeave);
+	}
 }
 
 /** commonWork 单次调用的可变状态（render 处理器通过绑定引用读取，重复调用时替换引用避免串台） */

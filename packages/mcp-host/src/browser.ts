@@ -111,19 +111,48 @@ export class BrowserHost {
 	private extensionId: string | null = null;
 	private lockFilePath: string | null = null;
 
-	async launch(options?: { profile?: string; bypass_proxy?: boolean }): Promise<LaunchResult> {
+	onNavigation?: (url: string, force: boolean) => void;
+	testMode = false;
+	private paused = false;
+
+	async restartIdleStudy() {
+		const page = await this.ensureWebPage();
+		for (const frame of page.frames()) {
+			if (await frame.locator('.TiMu,textarea,form input:checked,[contenteditable=true],#workpop:visible').count())
+				return;
+		}
+		await this.reloadWorker();
+	}
+
+	async reloadWorker() {
+		const page = await this.ensureWebPage();
+		await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
+		return { reloaded: true };
+	}
+
+	async testPage(): Promise<Page> {
+		if (!this.testMode) throw new Error('Launch with mode=tests first');
+		return this.ensureWebPage();
+	}
+
+	async launch(options?: {
+		mode?: 'tests' | 'study';
+		profile?: string;
+		bypass_proxy?: boolean;
+	}): Promise<LaunchResult> {
 		ensurePlaywrightEnv();
 		ensureRuntimeDirs();
 
 		const manifestPath = path.join(SCRIPTCAT_DIR, 'manifest.json');
-		if (!fs.existsSync(manifestPath)) {
+		const tests = options?.mode === 'tests';
+		if (!tests && !fs.existsSync(manifestPath)) {
 			throw new Error(`ScriptCat extension manifest not found at: ${manifestPath}`);
 		}
 
 		const bypassProxy = options?.bypass_proxy ?? true;
 		const { profile, userDataDir } = sanitizeProfileName(options?.profile);
 
-		if (this.context && this.profile === profile && this.bypassProxy === bypassProxy) {
+		if (this.context && this.testMode === tests && this.profile === profile && this.bypassProxy === bypassProxy) {
 			await this.ensureWebPage();
 			return {
 				launched: true,
@@ -148,6 +177,7 @@ export class BrowserHost {
 			// Lazy import so PLAYWRIGHT_BROWSERS_PATH is guaranteed to be set first.
 			const { chromium } = await import('playwright-core');
 
+			this.testMode = tests;
 			const args: string[] = [
 				`--disable-extensions-except=${SCRIPTCAT_DIR}`,
 				`--load-extension=${SCRIPTCAT_DIR}`,
@@ -156,12 +186,14 @@ export class BrowserHost {
 				'--no-first-run',
 				'--no-default-browser-check'
 			];
+			if (tests) args.splice(0, 2, '--disable-extensions');
 			if (bypassProxy) {
 				args.push('--no-proxy-server');
 			}
 
 			const context = await chromium.launchPersistentContext(userDataDir, {
-				headless: false,
+				headless: tests && process.env.OCS_TEST_HEADLESS === '1',
+				...(tests ? { channel: 'chromium' } : {}),
 				viewport: null,
 				ignoreDefaultArgs: ['--enable-automation'],
 				args
@@ -180,15 +212,56 @@ export class BrowserHost {
 			});
 
 			this.context = context;
+			await context.addInitScript((tests) => {
+				document.addEventListener(
+					'play',
+					(event) => {
+						if ((tests || (globalThis as any).__OCS_AGENT_PAUSED__) && event.target instanceof HTMLMediaElement)
+							event.target.pause();
+					},
+					true
+				);
+			}, tests);
+			const observe = (p: Page) => {
+				p.on('popup', (child) => {
+					if (this.testMode && this.activePage === p) {
+						child
+							.waitForURL(/\/mycourse\/studentstudy/, { timeout: 15000 })
+							.then(() => {
+								if (!child.isClosed() && this.context === context) {
+									this.activePage = child;
+									this.onNavigation?.(child.url(), true);
+								}
+							})
+							.catch(() => {});
+					}
+				});
+				p.on('framenavigated', (f) => {
+					if (this.paused)
+						void f
+							.evaluate(() => {
+								(globalThis as any).__OCS_AGENT_PAUSED__ = true;
+								if (document.documentElement) document.documentElement.dataset.ocsPaused = '1';
+								document.querySelectorAll<HTMLMediaElement>('audio,video').forEach((el) => el.pause());
+							})
+							.catch(() => {});
+					if (p === this.activePage && f === p.mainFrame()) this.onNavigation?.(p.url(), true);
+				});
+				p.on('close', () => {
+					if (p === this.activePage) this.onNavigation?.('', true);
+				});
+			};
+			context.pages().forEach(observe);
+			context.on('page', observe);
 			this.profile = profile;
 			this.userDataDir = userDataDir;
 			this.bypassProxy = bypassProxy;
 
 			let sw: ReturnType<BrowserContext['serviceWorkers']>[number] | undefined = context.serviceWorkers()[0];
-			if (!sw) {
+			if (!sw && !tests) {
 				sw = await context.waitForEvent('serviceworker', { timeout: 5000 }).catch(() => undefined);
 			}
-			if (sw) {
+			if (sw && !tests) {
 				try {
 					this.extensionId = new URL(sw.url()).hostname;
 				} catch {
@@ -208,7 +281,7 @@ export class BrowserHost {
 				userDataDir,
 				bypass_proxy: bypassProxy,
 				extension_path: SCRIPTCAT_DIR,
-				extension_loaded: Boolean(sw),
+				extension_loaded: !tests && Boolean(sw),
 				extension_id: this.extensionId
 			};
 		} catch (err) {
@@ -241,22 +314,12 @@ export class BrowserHost {
 			};
 		}
 
+		let capabilityTimer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			return await sw.evaluate(async () => {
-				const chromeApi = (globalThis as any).chrome;
-				if (!chromeApi?.userScripts || typeof chromeApi.userScripts.getScripts !== 'function') {
-					return {
-						service_worker_active: true,
-						allow_user_scripts_enabled: false,
-						ocs_registered: false,
-						ocs_v1_1_bootstrap_capable: false,
-						registered_script_count: 0,
-						reason: 'allow_user_scripts_disabled'
-					};
-				}
-				try {
-					const scripts = await chromeApi.userScripts.getScripts();
-					if (!Array.isArray(scripts)) {
+			return await Promise.race([
+				sw.evaluate(async () => {
+					const chromeApi = (globalThis as any).chrome;
+					if (!chromeApi?.userScripts || typeof chromeApi.userScripts.getScripts !== 'function') {
 						return {
 							service_worker_active: true,
 							allow_user_scripts_enabled: false,
@@ -266,40 +329,64 @@ export class BrowserHost {
 							reason: 'allow_user_scripts_disabled'
 						};
 					}
-					const userScripts = scripts.filter(
-						(s: any) => s && typeof s.id === 'string' && !s.id.startsWith('scriptcat-')
-					);
-					const ocsRegistered = userScripts.some((s: any) => {
-						const matches: string[] = Array.isArray(s.matches) ? s.matches : [];
-						return matches.some(
-							(m) =>
-								m.includes('chaoxing.com') ||
-								m.includes('zhihuishu.com') ||
-								m.includes('ocs-bridge-bootstrap')
+					try {
+						const scripts = await chromeApi.userScripts.getScripts();
+						if (!Array.isArray(scripts)) {
+							return {
+								service_worker_active: true,
+								allow_user_scripts_enabled: false,
+								ocs_registered: false,
+								ocs_v1_1_bootstrap_capable: false,
+								registered_script_count: 0,
+								reason: 'allow_user_scripts_disabled'
+							};
+						}
+						const userScripts = scripts.filter(
+							(s: any) => s && typeof s.id === 'string' && !s.id.startsWith('scriptcat-')
 						);
-					});
-					const bootstrapCapable = userScripts.some((s: any) => {
-						const matches: string[] = Array.isArray(s.matches) ? s.matches : [];
-						return matches.some((m) => m.includes('ocs-bridge-bootstrap'));
-					});
-					return {
-						service_worker_active: true,
-						allow_user_scripts_enabled: true,
-						ocs_registered: ocsRegistered,
-						ocs_v1_1_bootstrap_capable: bootstrapCapable,
-						registered_script_count: userScripts.length
-					};
-				} catch (err) {
-					return {
-						service_worker_active: true,
-						allow_user_scripts_enabled: false,
-						ocs_registered: false,
-						ocs_v1_1_bootstrap_capable: false,
-						registered_script_count: 0,
-						reason: String(err)
-					};
-				}
-			});
+						const ocsRegistered = userScripts.some((s: any) => {
+							const matches: string[] = Array.isArray(s.matches) ? s.matches : [];
+							return matches.some(
+								(m) => m.includes('chaoxing.com') || m.includes('zhihuishu.com') || m.includes('ocs-bridge-bootstrap')
+							);
+						});
+						const bootstrapCapable = userScripts.some((s: any) => {
+							const matches: string[] = Array.isArray(s.matches) ? s.matches : [];
+							return matches.some((m) => m.includes('ocs-bridge-bootstrap'));
+						});
+						return {
+							service_worker_active: true,
+							allow_user_scripts_enabled: true,
+							ocs_registered: ocsRegistered,
+							ocs_v1_1_bootstrap_capable: bootstrapCapable,
+							registered_script_count: userScripts.length
+						};
+					} catch (err) {
+						return {
+							service_worker_active: true,
+							allow_user_scripts_enabled: false,
+							ocs_registered: false,
+							ocs_v1_1_bootstrap_capable: false,
+							registered_script_count: 0,
+							reason: String(err)
+						};
+					}
+				}),
+				new Promise<UserscriptCapabilities>((resolve) => {
+					capabilityTimer = setTimeout(
+						() =>
+							resolve({
+								service_worker_active: true,
+								allow_user_scripts_enabled: false,
+								ocs_registered: false,
+								ocs_v1_1_bootstrap_capable: false,
+								registered_script_count: 0,
+								reason: 'scriptcat_service_worker_unresponsive'
+							}),
+						8000
+					);
+				})
+			]);
 		} catch (err) {
 			return {
 				service_worker_active: true,
@@ -309,6 +396,8 @@ export class BrowserHost {
 				registered_script_count: 0,
 				reason: String(err)
 			};
+		} finally {
+			if (capabilityTimer !== undefined) clearTimeout(capabilityTimer);
 		}
 	}
 
@@ -332,7 +421,11 @@ export class BrowserHost {
 			}
 		}
 
-		const capabilities = await this.inspectUserscriptCapabilities();
+		let capabilities = await this.inspectUserscriptCapabilities();
+		if (capabilities.reason === 'scriptcat_service_worker_unresponsive') {
+			const restarted = await this.restartUnresponsiveScriptCat();
+			if (restarted) capabilities = await this.inspectUserscriptCapabilities();
+		}
 		if (!capabilities.allow_user_scripts_enabled || !capabilities.ocs_v1_1_bootstrap_capable) {
 			return {
 				bootstrapped: false,
@@ -388,6 +481,39 @@ export class BrowserHost {
 		}
 	}
 
+	/** Restart only an enabled, unpacked ScriptCat when its worker cannot answer. */
+	private async restartUnresponsiveScriptCat(): Promise<boolean> {
+		if (!this.context || !this.extensionId) return false;
+		const page = await this.context.newPage();
+		const url = `chrome://extensions/?id=${this.extensionId}`;
+		let wasEnabled = false;
+		try {
+			await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
+			const devMode = page.locator('#devMode');
+			if (!(await devMode.evaluate((el: any) => el.checked))) return false;
+			const toggle = page.locator('extensions-detail-view #enableToggle');
+			await toggle.waitFor({ state: 'visible', timeout: 5000 });
+			wasEnabled = await toggle.evaluate((el: any) => Boolean(el.checked));
+			if (!wasEnabled) return false;
+			await toggle.click({ timeout: 5000 });
+			return true;
+		} catch {
+			return false;
+		} finally {
+			if (wasEnabled) {
+				try {
+					await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
+					const toggle = page.locator('extensions-detail-view #enableToggle');
+					await toggle.waitFor({ state: 'visible', timeout: 5000 });
+					if (!(await toggle.evaluate((el: any) => el.checked))) await toggle.click({ timeout: 5000 });
+				} catch (error) {
+					console.error('[ocs-agent] Failed to restore ScriptCat after restart:', error);
+				}
+			}
+			await page.close().catch(() => undefined);
+		}
+	}
+
 	async checkActivePageOcsMounted(): Promise<boolean> {
 		if (!this.context) {
 			return false;
@@ -400,8 +526,7 @@ export class BrowserHost {
 			const mounted = await frame
 				.evaluate(() => {
 					return (
-						document.documentElement?.dataset?.ocsAgentMounted === '1' ||
-						Boolean(document.querySelector('#ocsjs'))
+						document.documentElement?.dataset?.ocsAgentMounted === '1' || Boolean(document.querySelector('#ocsjs'))
 					);
 				})
 				.catch(() => false);
@@ -441,7 +566,7 @@ export class BrowserHost {
 		const page = await this.ensureWebPage();
 		let intercepted = false;
 		try {
-			await page.goto(parsed.toString(), { waitUntil: 'domcontentloaded', timeout: 30000 });
+			await page.goto(parsed.toString(), { waitUntil: 'domcontentloaded', timeout: 60000 });
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			if (!msg.includes('Download is starting')) {
@@ -489,7 +614,7 @@ export class BrowserHost {
 		const filename = `screenshot-${Date.now()}.png`;
 		const outputPath = path.join(TMP_IMAGES_DIR, filename);
 
-		const buffer = await page.screenshot({ path: outputPath, fullPage });
+		const buffer = await page.screenshot({ path: outputPath, fullPage, style: '#ocsjs {visibility:hidden!important}' });
 		this.pruneOldScreenshots();
 
 		const title = await page.title().catch(() => '');
@@ -552,8 +677,7 @@ export class BrowserHost {
 				let urlMatched = false;
 				let sameSite = false;
 				if (targetUrlContains) {
-					urlMatched =
-						currentUrl.includes(targetUrlContains) && (allowLoginPatternInTarget || !isLoginUrl(currentUrl));
+					urlMatched = currentUrl.includes(targetUrlContains) && (allowLoginPatternInTarget || !isLoginUrl(currentUrl));
 					sameSite = targetSiteKey ? getSiteKey(parsed) === targetSiteKey : true;
 				} else if (targetSiteKey) {
 					sameSite = getSiteKey(parsed) === targetSiteKey;
@@ -577,7 +701,12 @@ export class BrowserHost {
 					if (!settledUrl.includes(targetUrlContains) || (!allowLoginPatternInTarget && isLoginUrl(settledUrl))) {
 						continue;
 					}
-				} else if (!targetSiteKey || getSiteKey(settledParsed) !== targetSiteKey || settledUrl === startUrl || isLoginUrl(settledUrl)) {
+				} else if (
+					!targetSiteKey ||
+					getSiteKey(settledParsed) !== targetSiteKey ||
+					settledUrl === startUrl ||
+					isLoginUrl(settledUrl)
+				) {
 					continue;
 				}
 
@@ -629,6 +758,7 @@ export class BrowserHost {
 	}
 
 	async pauseAllMediaAndWorkers(): Promise<{ paused_media_count: number; frames_updated: number }> {
+		this.paused = true;
 		if (!this.context) {
 			return { paused_media_count: 0, frames_updated: 0 };
 		}
@@ -639,10 +769,17 @@ export class BrowserHost {
 				const count = await frame
 					.evaluate(() => {
 						(globalThis as any).__OCS_AGENT_PAUSED__ = true;
+						if (document.documentElement) document.documentElement.dataset.ocsPaused = '1';
 						let mediaCount = 0;
 						document.querySelectorAll('video, audio').forEach((el) => {
 							const media = el as HTMLMediaElement;
 							media.pause();
+							if (!media.dataset.ocsPauseGuard) {
+								media.dataset.ocsPauseGuard = '1';
+								media.addEventListener('play', () => {
+									if ((globalThis as any).__OCS_AGENT_PAUSED__) media.pause();
+								});
+							}
 							mediaCount++;
 						});
 						return mediaCount;
@@ -658,6 +795,7 @@ export class BrowserHost {
 	}
 
 	async resumeAllMediaAndWorkers(): Promise<{ frames_updated: number }> {
+		this.paused = false;
 		if (!this.context) {
 			return { frames_updated: 0 };
 		}
@@ -667,6 +805,7 @@ export class BrowserHost {
 				const ok = await frame
 					.evaluate(() => {
 						(globalThis as any).__OCS_AGENT_PAUSED__ = false;
+						if (document.documentElement) delete document.documentElement.dataset.ocsPaused;
 						return true;
 					})
 					.catch(() => false);

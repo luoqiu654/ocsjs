@@ -920,6 +920,7 @@ export const BackgroundProject = Project.create({
 				}
 			},
 			oncomplete() {
+				if (location.pathname.includes('/mycourse/studentstudy')) return;
 				if (this.cfg.autoNotify && $.isInTopWindow()) {
 					if (this.cfg.notToday === -1 || this.cfg.notToday !== new Date().getDate()) {
 						const infos = $gm.getInfos();

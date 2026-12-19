@@ -34,6 +34,25 @@ export function createDefaultQuestionResolver<E>(
 			}
 
 			const answers = infos.map((info) => info.results.map((res) => res.answer)).flat();
+			// Some platforms place all labelled choices inside the question image and
+			// expose empty option nodes. Preserve the position explicitly: looking up
+			// an empty string with indexOf would always select the first node.
+			if (optionTexts.length > 1) {
+				const labels = answers.map((answer) => answer.trim().toUpperCase());
+				if (labels.length === 1 && /^[A-Z]$/.test(labels[0])) {
+					const exact = optionTexts.flatMap((t, i) => (t.trim() === answers[0].trim() ? [i] : []));
+					if (exact.length > 1) return { finish: false, allAnswer: answers, options: optionTexts };
+					const index = exact[0] ?? labels[0].charCodeAt(0) - 65;
+					if (index >= options.length) return { finish: false, allAnswer: answers, options: optionTexts };
+					if (index < options.length) {
+						await handler('single', labels[0], options[index], ctx);
+						return { finish: true, option: labels[0] };
+					}
+				}
+				if (optionTexts.every((text) => !text.trim())) {
+					return { finish: false, allAnswer: answers, options: optionTexts };
+				}
+			}
 
 			const result = resolveSingle(answers, optionTexts, ctx.answerSeparators);
 

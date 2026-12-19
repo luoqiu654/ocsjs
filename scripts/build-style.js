@@ -19,15 +19,15 @@ const OUTPUT = path.join(ROOT, 'packages/scripts/assets/css/style.css');
 const WATCH_DIR = path.join(ROOT, 'packages/scripts/assets/less');
 
 /** 编译 style.less -> style.css */
-async function build() {
+async function build(output = OUTPUT) {
 	const source = fs.readFileSync(ENTRY, 'utf8');
 	const result = await less.render(source, {
 		filename: ENTRY,
 		// 压缩由下游构建（userscript 打包）决定是否处理，这里保留可读格式
 		compress: false
 	});
-	fs.writeFileSync(OUTPUT, result.css);
-	console.log(`[style] 编译完成: ${path.relative(ROOT, OUTPUT)} (${(result.css.length / 1024).toFixed(1)} KB)`);
+	fs.writeFileSync(output, result.css);
+	console.log(`[style] 编译完成: ${path.relative(ROOT, output)} (${(result.css.length / 1024).toFixed(1)} KB)`);
 }
 
 /** 监听 less 目录，变化时防抖自动编译 */

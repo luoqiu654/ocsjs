@@ -1,3 +1,4 @@
+import { TestSession, catalog } from './exam.js';
 import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -20,6 +21,11 @@ async function main(): Promise<void> {
 
 	const bridge = new OcsBridge();
 	const browser = new BrowserHost();
+	const exam = new TestSession(() => browser.testPage(), bridge);
+	browser.onNavigation = (url, force) => {
+		bridge.navigate(url, force);
+		exam.reset();
+	};
 
 	// Codex may start one MCP process per chat; start Bridge lazily on active usage.
 	// If the default port is busy and strict mode is off, OcsBridge automatically binds an ephemeral port.
@@ -54,14 +60,20 @@ async function main(): Promise<void> {
 
 	server.tool(
 		'launch_browser',
-		'Launch managed D-drive Chromium with ScriptCat extension and persistent userDataDir',
+		'Launch managed Chromium. Use tests for direct chapter tests without ScriptCat or background progression.',
 		{
+			mode: z.enum(['study', 'tests']).default('study'),
 			profile: z.string().optional().default('default'),
 			bypass_proxy: z.boolean().optional().default(true)
 		},
-		async ({ profile, bypass_proxy }) => {
+		async ({ profile, bypass_proxy, mode }) => {
 			await ensureBridge();
-			const result = await browser.launch({ profile, bypass_proxy });
+			const result = await browser.launch({ profile, bypass_proxy, mode });
+			if (!result.reused) {
+				bridge.navigate('', true);
+				exam.clearSession();
+			}
+			if (browser.testMode) return json({ ...result, mode, version: OCS_AGENT_VERSION });
 			const syncResult = await browser.syncBridgeBootstrap(bridge);
 			return {
 				content: [
@@ -92,9 +104,11 @@ async function main(): Promise<void> {
 		},
 		async ({ url }) => {
 			await ensureBridge();
-			if (!url.endsWith('.user.js') && !bridge.getHeartbeat().received) {
+			exam.reset();
+			if (!browser.testMode && !url.endsWith('.user.js') && !bridge.getHeartbeat().received) {
 				await browser.syncBridgeBootstrap(bridge);
 			}
+			bridge.navigate(url, true);
 			const result = await browser.openCourse(url);
 			return {
 				content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
@@ -157,10 +171,22 @@ async function main(): Promise<void> {
 		},
 		async ({ timeout_sec }) => {
 			await ensureBridge();
-			const task = await bridge.waitForQuestion(timeout_sec);
+			const task = browser.testMode ? null : await bridge.waitForQuestion(timeout_sec);
 			if (!task) {
 				return {
-					content: [{ type: 'text', text: JSON.stringify({ status: 'idle' }) }]
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({
+								status: bridge.getControlState().paused
+									? 'paused'
+									: browser.testMode
+									? 'use_get_test_questions'
+									: 'idle',
+								pending: bridge.getStats().pending
+							})
+						}
+					]
 				};
 			}
 
@@ -179,9 +205,9 @@ async function main(): Promise<void> {
 				image_files: task.image_files
 			};
 
-			const content: Array<
-				{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
-			> = [{ type: 'text', text: JSON.stringify(payload, null, 2) }];
+			const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+				{ type: 'text', text: JSON.stringify(payload, null, 2) }
+			];
 
 			for (const imgPath of task.image_files) {
 				try {
@@ -209,12 +235,14 @@ async function main(): Promise<void> {
 			task_id: z.string().min(1),
 			answer: z.string(),
 			note: z.string().optional(),
-			claim_token: z.string().optional()
+			claim_token: z.string().min(1)
 		},
 		async ({ task_id, answer, note, claim_token }) => {
 			const result = bridge.submitAnswer(task_id, answer, note, claim_token);
 			return {
-				content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+				content: [
+					{ type: 'text', text: JSON.stringify({ ...result, stage: 'received', selection_verified: false }, null, 2) }
+				]
 			};
 		}
 	);
@@ -232,6 +260,7 @@ async function main(): Promise<void> {
 				pause_reason: reason || 'paused_by_agent'
 			});
 			const mediaPause = await browser.pauseAllMediaAndWorkers();
+			if (close_browser) exam.reset();
 			let closed = false;
 			if (close_browser) {
 				await browser.close();
@@ -257,31 +286,31 @@ async function main(): Promise<void> {
 		}
 	);
 
-	server.tool(
-		'resume_study',
-		'Clear pause state so OCS workers and media playback can resume',
-		{},
-		async () => {
-			const control = bridge.setControlState({ paused: false });
-			const mediaResume = await browser.resumeAllMediaAndWorkers();
-			return {
-				content: [
-					{
-						type: 'text',
-						text: JSON.stringify(
-							{
-								ok: true,
-								control,
-								...mediaResume
-							},
-							null,
-							2
-						)
-					}
-				]
-			};
+	server.tool('resume_study', 'Clear pause state so OCS workers and media playback can resume', {}, async () => {
+		const wasPaused = bridge.getControlState().paused;
+		const control = bridge.setControlState({ paused: false });
+		const mediaResume = await browser.resumeAllMediaAndWorkers();
+		if (wasPaused && !browser.testMode) {
+			const status = await browser.getStatus();
+			if (status.page_url?.includes('/mycourse/studentstudy')) await browser.restartIdleStudy();
 		}
-	);
+		return {
+			content: [
+				{
+					type: 'text',
+					text: JSON.stringify(
+						{
+							ok: true,
+							control,
+							...mediaResume
+						},
+						null,
+						2
+					)
+				}
+			]
+		};
+	});
 
 	server.tool(
 		'set_study_scope',
@@ -306,6 +335,7 @@ async function main(): Promise<void> {
 				nextScope = Object.keys(candidate).length > 0 ? candidate : null;
 			}
 			const control = bridge.setControlState({ scope: nextScope });
+			exam.reset();
 			const pushRes = await browser.pushScopeToAllFrames(control.scope ?? null);
 			return {
 				content: [
@@ -331,6 +361,8 @@ async function main(): Promise<void> {
 		'Close the managed Chromium browser cleanly while keeping the MCP server available',
 		{},
 		async () => {
+			bridge.navigate('', true);
+			exam.reset();
 			await browser.close();
 			return {
 				content: [{ type: 'text', text: JSON.stringify({ ok: true, browser_closed: true }, null, 2) }]
@@ -346,13 +378,22 @@ async function main(): Promise<void> {
 			const userscriptPath = getUserscriptPath();
 			const userscriptBuildExists = Boolean(userscriptPath);
 			const browserStatus = await browser.getStatus();
+			if (browser.testMode)
+				return json({
+					version: OCS_AGENT_VERSION,
+					mode: 'tests',
+					browser: browserStatus,
+					control_state: bridge.getControlState(),
+					userscript_ready: false,
+					userscript_ready_reason: 'disabled_in_test_mode'
+				});
 			let capabilities = await browser.inspectUserscriptCapabilities();
 
 			if (
 				browserStatus.launched &&
 				capabilities.allow_user_scripts_enabled &&
 				capabilities.ocs_v1_1_bootstrap_capable &&
-				!bridge.getHeartbeat().received
+				!bridge.getHeartbeat().last_seen_at
 			) {
 				const syncRes = await browser.syncBridgeBootstrap(bridge);
 				capabilities = syncRes.capabilities;
@@ -366,12 +407,20 @@ async function main(): Promise<void> {
 				userscriptReadyReason = 'userscript_not_built';
 			} else if (!browserStatus.launched) {
 				userscriptReadyReason = 'browser_not_launched';
+			} else if (capabilities.reason === 'scriptcat_service_worker_unresponsive') {
+				userscriptReadyReason = capabilities.reason;
 			} else if (!capabilities.allow_user_scripts_enabled) {
 				userscriptReadyReason = 'allow_user_scripts_disabled';
 			} else if (!capabilities.ocs_registered) {
 				userscriptReadyReason = 'userscript_not_installed';
 			} else if (!capabilities.ocs_v1_1_bootstrap_capable) {
 				userscriptReadyReason = 'userscript_outdated_reinstall_required';
+			} else if (heartbeat.received && !heartbeat.script_version?.includes('-agent.' + OCS_AGENT_VERSION)) {
+				userscriptReadyReason = 'userscript_outdated_reinstall_required';
+			} else if (!activePageMounted) {
+				userscriptReadyReason = 'not_mounted';
+			} else if (heartbeat.page_url !== browserStatus.page_url) {
+				userscriptReadyReason = 'heartbeat_page_mismatch';
 			} else if (!heartbeat.received) {
 				userscriptReadyReason = 'bootstrap_handshake_pending';
 			}
@@ -379,6 +428,8 @@ async function main(): Promise<void> {
 			const userscriptReady = userscriptReadyReason === 'ready';
 
 			const status = {
+				version: OCS_AGENT_VERSION,
+				mode: 'study',
 				bridge: bridge.getStats(),
 				control_state: bridge.getControlState(),
 				heartbeat,
@@ -397,6 +448,118 @@ async function main(): Promise<void> {
 		}
 	);
 
+	function json(value: unknown) {
+		return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
+	}
+	const paper_id = z.string().uuid(),
+		number = z.number().int().positive();
+	const entry = z.object({
+		number,
+		picks: z.array(number).default([]),
+		blanks: z.array(z.string().trim().min(1)).optional()
+	});
+	server.tool('list_chapters', 'Read study catalog in tests mode', {}, async () =>
+		json(await catalog(await browser.testPage()))
+	);
+	server.tool('list_chapter_tests', 'Read test entries and observed completion marks', {}, async () =>
+		json((await catalog(await browser.testPage())).filter((r) => r.test))
+	);
+	server.tool(
+		'open_chapter',
+		'Open a chapter by catalog id in tests mode',
+		{ chapter_id: z.string().regex(/^\d+$/) },
+		async (a) => json(await exam.exclusive(() => exam.open(a.chapter_id)))
+	);
+	server.tool(
+		'get_question_image',
+		'Render one complete question including custom fonts and options',
+		{ paper_id, number },
+		async (a) => ({
+			content: [
+				{
+					type: 'image' as const,
+					mimeType: 'image/png',
+					data: await exam.exclusive(() => exam.questionImage(a.paper_id, a.number))
+				}
+			]
+		})
+	);
+	server.tool('get_test_questions', 'Read full paper, numbered images and selected positions', {}, async () =>
+		json(await exam.exclusive(() => exam.read()))
+	);
+	server.tool('get_selected_answers', 'Read live selections', {}, async () =>
+		json(
+			(await exam.exclusive(() => exam.read())).questions.map(({ number, picks, blanks }) => ({
+				number,
+				picks,
+				blanks
+			}))
+		)
+	);
+	server.tool(
+		'get_test_images',
+		'Read numbered formula images',
+		{ paper_id, start: number.default(1), count: number.max(8).default(4) },
+		async (a) => {
+			const images = await exam.exclusive(() => exam.preview(a.paper_id, a.start, a.count));
+			return {
+				content: images.flatMap(({ number, png }) => [
+					...json({ number, available: !!png }).content,
+					...(png ? [{ type: 'image' as const, data: png, mimeType: 'image/png' }] : [])
+				])
+			};
+		}
+	);
+	server.tool(
+		'set_test_answers',
+		'Apply one-based option positions or blanks, then read back. Does not submit.',
+		{ paper_id, answers: z.array(entry).min(1) },
+		async (a) => json(await exam.exclusive(() => exam.apply(a.paper_id, a.answers)))
+	);
+	server.tool('verify_answers', 'Compare live selections with expected answers', {}, async () =>
+		json(await exam.exclusive(() => exam.verify()))
+	);
+	server.tool(
+		'submit_test',
+		'Submit a verified complete paper once and check platform result',
+		{ paper_id },
+		async (a) => json(await exam.exclusive(() => exam.submit(a.paper_id)))
+	);
+	server.tool(
+		'get_test_result',
+		'Read platform score; optionally reload a completed paper to verify catalog',
+		{ reload: z.boolean().default(false) },
+		async (a) => json(await exam.exclusive(() => (a.reload ? exam.reloadResult() : exam.result())))
+	);
+	server.tool(
+		'skip_question',
+		'Mark question for review or release queued task',
+		{ paper_id: paper_id.optional(), number: number.optional(), task_id: z.string().uuid().optional() },
+		async (a) => {
+			if (a.task_id) return json(bridge.cancelTask(a.task_id, 'skipped'));
+			if (!a.paper_id || !a.number) throw Error('Supply paper_id and number');
+			return json(await exam.exclusive(() => exam.apply(a.paper_id!, [], [a.number!])));
+		}
+	);
+	server.tool('cancel_question', 'Cancel queued task', { task_id: z.string().uuid() }, async (a) =>
+		json(bridge.cancelTask(a.task_id))
+	);
+	server.tool('get_execution_log', 'Recent session events without answers or tokens', {}, async () =>
+		json(bridge.history())
+	);
+	server.tool(
+		'reset_worker',
+		'Cancel stale tasks and reload current document. Unsaved edits may be lost.',
+		{},
+		async () =>
+			json(
+				await exam.exclusive(async () => {
+					bridge.resetTasks('worker_reset');
+					exam.reset();
+					return browser.reloadWorker();
+				})
+			)
+	);
 	const transport = new StdioServerTransport();
 	await server.connect(transport);
 	console.error('[ocs-agent] MCP stdio server connected');

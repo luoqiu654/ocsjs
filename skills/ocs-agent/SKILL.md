@@ -7,6 +7,20 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
 
 本 Skill 用于指导宿主 AI Agent（Codex Desktop / Antigravity 等）通过 `ocs-agent` MCP Server 驱动本地托管 Chromium 与 ScriptCat 中的魔改 OCS 5.0 脚本，实现“除登录/强人机验证外全程免人工干预”的网课学习与自动化答题。
 
+## V1.2 学习通章节测验
+
+仅处理章节测验时优先使用 `launch_browser(mode="tests")`。此模式沿用托管浏览器的登录资料，禁用扩展和自动学习。返回 `disabled_in_test_mode` 属于预期状态。不要等待脚本队列。切换模式会关闭原有托管窗口，先核验未保存的作答。
+
+1. 用 `open_course` 打开课程，登录验证交由用户。用 `list_chapters` 或 `list_chapter_tests` 读取真实目录。完成标记缺失时为未知，禁止将未知视为完成。用 `open_chapter(chapter_id)` 按目录 ID 打开目标。不要自行推算 ID。
+2. 用 `get_test_questions` 获取整卷、题序和 paper_id。若 complete 为真，直接核验成绩，不重复作答。遇到图片用 `get_test_images(paper_id,start,count)`，从 1 开始，每批至多 8 张。图片编号与选项序号不同。字形乱码或图片缺失时用 `get_question_image(paper_id,number)` 获取整题截图复核。
+3. 用 Python 验算数理题。用 `set_test_answers` 分批传入 `{"paper_id":"当前试卷标识","answers":[{"number":1,"picks":[2]},{"number":2,"picks":[1,3]},{"number":3,"blanks":["文本"]}]}`。题号与选项位置从 1 开始，以本次读取顺序为准。疑题用 `skip_question(paper_id,number)` 留待复核，继续其他题，重新填写后解除标记。
+4. 用 `get_selected_answers` 回读，`verify_answers` 检查 missing、mismatch 和 skipped。verified 仅代表 DOM 与预期一致。仅在用户要求完成或提交且 verified 为真时调用一次 `submit_test(paper_id)`。未确认时检查 `get_test_result` 和截图，禁止盲目重试。完成后用 `get_test_result(reload=true)` 核对刷新后目录。只报告平台可见分数。
+5. 页面换卷、刷新或切章后重新获取 paper_id。可用 `get_execution_log` 查会话事件。确认无未保存数据时才用 `reset_worker` 重载。恢复只比较同一会话同一试卷的预期，禁止根据旧题号重放。人工验证出现时立即暂停。
+
+## 脚本模式
+
+视频和传统队列使用 `launch_browser(mode="study")`。下文为此模式规程。用 `cancel_question(task_id)` 取消失效任务，用 `skip_question(task_id)` 标记疑题。submit_answer 仅表示桥接收到答案。
+
 ## 1. 可用 MCP 工具清单
 
 | 工具名 | 参数 | 用途 |
@@ -16,7 +30,7 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
 | `take_screenshot` | `full_page`（默认 `false`） | 截图并返回落盘路径及图像内容，用于判断登录页、验证码或异常弹窗 |
 | `wait_for_human_login` | `timeout_sec`（默认 `180`），`target_url_contains?` | 暂停并等待用户手动扫码/登录/验证，限定同站点跳转并校验登录态 |
 | `wait_for_question` | `timeout_sec`（默认 `45`） | 阻塞等待 OCS 脚本推送待答题目；返回含 `claim_token`；超时返回 `{ "status": "idle" }` |
-| `submit_answer` | `task_id`，`answer`，`note?`，`claim_token?` | 向 Bridge 提交标准格式答案，供 OCS 短轮询取走并自动填答 |
+| `submit_answer` | `task_id`，`answer`，`note?`，`claim_token` | 向 Bridge 提交标准格式答案，供 OCS 短轮询取走并自动填答 |
 | `pause_study` | `reason?`，`close_browser?`（默认 `false`） | 立即暂停浏览器音视频与自动跳章逻辑，并可选关闭浏览器 |
 | `resume_study` | 无 | 解除暂停状态，恢复自动学习与音视频播放 |
 | `set_study_scope` | `max_major_chapter?`，`chapter_prefix?`，`current_section_only?`，`max_sections?`，`clear?` | 限定自动学习/跳章边界（如仅完成第一章 `max_major_chapter=1`） |
@@ -29,7 +43,7 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
 2. 调用 `get_session_status()` 核查真实状态字段：
    - 仅当 `userscript_ready === true`（`userscript_build_exists`、`allow_user_scripts_enabled`、`ocs_registered`、`ocs_v1_1_bootstrap_capable` 与 `heartbeat.received` 均满足）时表示脚本真正可用。
    - 若 `userscript_ready_reason` 为 `allow_user_scripts_disabled`：提示用户在 `chrome://extensions` 中为 ScriptCat 开启一次「允许用户脚本 / Allow User Scripts」。
-   - 若为 `userscript_not_installed` 或 `userscript_outdated_reinstall_required`：调用 `open_course(bridge.url + "/ocs-agent.user.js")` 引导用户在 ScriptCat 中安装/更新 V1.1 魔改脚本。
+   - 若为 `userscript_not_installed` 或 `userscript_outdated_reinstall_required`：调用 `open_course(bridge.url + "/ocs-agent.user.js")` 引导用户在 ScriptCat 中安装/更新 V1.2 魔改脚本。
 3. 若用户指定了学习范围（例如“只完成第一章”或“只看当前小节”），**必须**在进入自动学习前调用 `set_study_scope(...)`（例如 `set_study_scope(max_major_chapter=1)`）。
 4. 调用 `open_course(url)` 打开目标网课平台。
 5. 调用 `take_screenshot()` 检查当前画面：
@@ -46,7 +60,7 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
      & 'C:\Tools\uv\bin\uv.exe' run python -c "..."
      ```
    - **专业课冷门题**：如用户指定了本地课件/资料目录，优先检索本地资料核实后再作答。
-   - 核对题型 `type` 与选项 `options`，严格按第 4 节格式规范调用 `submit_answer(task_id, answer, note, claim_token)`（建议透传 `claim_token` 以校验租约归属）。
+   - 核对题型 `type` 与选项 `options`，严格按第 4 节格式规范调用 `submit_answer(task_id, answer, note, claim_token)`（必须透传 `claim_token` 以校验租约归属）。
 3. **极简进度输出**：
    - 每提交一题，在对话中仅输出单行极简进度，例如：
      `✓ [single] <task_id> 已提交`
@@ -70,4 +84,4 @@ description: Operate the OCS-Agent MCP server to launch a managed D-drive Chromi
    - 遇到普通网络波动、视频加载卡死或页面偶发白屏，可提示状态并重新导航或刷新恢复；不得将加载失败的任务视为完成。
    - 遇到 **人脸识别、短信验证码、滑块/点选强人机验证、账号踢出登录**，**立即暂停循环**，明确通知用户人工介入，并在用户处理后重新核对截图或调用 `wait_for_human_login`。
    - **严禁**尝试绕过或自动破解任何 CAPTCHA / 人机验证。
-3. **上下文窗口防爆**：单个会话每累计完成 **25 题** 或完成一个完整大章节后，主动提示用户新开会话继续值守（持久化 `profile` 会自动保留登录态与已装脚本）。
+3. 每份试卷结束后记录平台核验结果，切换前检查是否有未完成任务。

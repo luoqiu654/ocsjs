@@ -1,25 +1,44 @@
 // @ts-check
 
 const { series } = require('gulp');
-const del = require('del');
+
 const util = require('util');
-const { version } = require('../package.json');
+const { version: agentVersion } = require('../packages/mcp-host/package.json');
 /** @type {(...args: any[])=> Promise<void>} */
 const execOut = util.promisify(require('./utils').execOut);
 const { createUserScript, createMetaFile } = require('../packages/utils');
 const path = require('path');
-const dotenv = require('dotenv');
+const dotenv = require(require.resolve('dotenv', { paths: [path.resolve(__dirname, '../packages/scripts')] }));
 const fs = require('fs');
 const { build: buildStyle } = require('./build-style');
 
 dotenv.config();
 
-const distPath = process.env.BUILD_PATH || '../dist';
-console.log('BUILD_PATH: ', distPath);
-const distResolvedPath = path.resolve(__dirname, distPath);
+const output = path.resolve(__dirname, process.env.BUILD_PATH || '../dist');
+const watching = process.argv.some((arg) => arg.endsWith('dev-core.js'));
+const distResolvedPath = watching ? output : fs.mkdtempSync(path.join(__dirname, '.ocs-build-'));
+const distPath = path.relative(__dirname, distResolvedPath);
+process.env.VITE_BUILD_PATH = distResolvedPath;
+process.env.PATH = [
+	'../node_modules/.bin',
+	'../packages/scripts/node_modules/.bin',
+	'../packages/core/node_modules/.bin'
+]
+	.map((p) => path.resolve(__dirname, p))
+	.concat(process.env.PATH || '')
+	.join(path.delimiter);
 
-function cleanOutput() {
-	return del([distPath, '../lib'], { force: true });
+async function publishBuild() {
+	for (const file of ['ocs.common.user.js', 'ocs.user.js', 'index.js', 'core.js']) {
+		if (!fs.statSync(path.join(distResolvedPath, file)).size) throw Error('Empty build: ' + file);
+	}
+	fs.mkdirSync(output, { recursive: true });
+	for (const file of fs.readdirSync(distResolvedPath)) {
+		const target = path.join(output, file);
+		fs.copyFileSync(path.join(distResolvedPath, file), target + '.new');
+		fs.renameSync(target + '.new', target);
+	}
+	fs.rmSync(distResolvedPath, { recursive: true });
 }
 
 async function testResolver() {
@@ -33,14 +52,16 @@ async function buildPackages() {
 	await execOut('vite build', { cwd: '../packages/scripts' });
 }
 
-const CSS_PATH = path.join(__dirname, '../packages/scripts/assets/css/style.css');
+const CSS_PATH = watching
+	? path.resolve(__dirname, '../packages/scripts/assets/css/style.css')
+	: path.join(distResolvedPath, 'style.css');
 
 /**
  * 加载 dist 产物（清除 require 缓存，供 dev 监听模式重复调用）
  * @returns {import('../packages/scripts/src/index')}
  */
 function loadDistOcs() {
-	const distIndex = path.join(distPath, 'index.js');
+	const distIndex = path.join(distResolvedPath, 'index.js');
 	delete require.cache[require.resolve(distIndex)];
 	// @ts-ignore
 	return require(distIndex);
@@ -76,7 +97,7 @@ function createOptions(ocs) {
 		},
 		metadata: {
 			name: 'OCS 网课助手',
-			version: version,
+			version: '5.8.2-agent.' + agentVersion,
 			description: [
 				'OCS(online-course-script) 网课助手，官网 https://docs.ocsjs.com ，专注于帮助大学生从网课中释放出来',
 				'让自己的时间把握在自己的手中，拥有人性化的操作页面，流畅的步骤提示，支持 ',
@@ -140,12 +161,12 @@ async function createDevUserScript() {
 	devOpts.parseRequire = false;
 	devOpts.parseResource = false;
 	devOpts.metadata.name = devOpts.metadata.name + '(dev)';
-	devOpts.metadata.require = ['file:///' + path.join(distResolvedPath, 'index.js')];
-	devOpts.metadata.resource = [`STYLE file:///${CSS_PATH}`];
+	devOpts.metadata.require = ['file:///' + path.join(output, 'index.js')];
+	devOpts.metadata.resource = [`STYLE file:///${path.join(output, 'style.css')}`];
 	devOpts.entry = path.join(__dirname, '../packages/scripts/entry.dev.js');
 	devOpts.dist = path.join(distResolvedPath, 'ocs.dev.user.js');
-	/** 导出样式文件 */
-	fs.copyFileSync(CSS_PATH, path.join(distResolvedPath, 'style.css'));
+	if (watching) fs.copyFileSync(CSS_PATH, path.join(output, 'style.css'));
+
 	console.log('createUserScript: ', devOpts.metadata.name, devOpts.dist);
 	await createUserScript(devOpts);
 }
@@ -155,7 +176,7 @@ async function createUserJs() {
 	require('browser-env')();
 
 	/** 先编译样式（easy-us 基础样式 + OCS 自定义样式），保证 style.css 为最新 */
-	await buildStyle();
+	await buildStyle(CSS_PATH);
 
 	// @ts-ignore
 	globalThis.unsafeWindow = {};
@@ -185,4 +206,4 @@ async function createUserJs() {
 }
 
 exports.createDevUserScript = createDevUserScript;
-exports.default = series(cleanOutput, testResolver, buildPackages, createUserJs);
+exports.default = series(testResolver, buildPackages, createUserJs, publishBuild);

@@ -1,0 +1,9 @@
+{
+  "name": "ocs-agent",
+  "version": "1.2.0",
+  "description": "Agent takeover plugin for online course tasks with an OCS userscript, Skill, and local MCP server.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "interface": { "displayName": "OCS Agent", "shortDescription": "脚本、Skill 与 MCP 组成的网课 Agent 接管插件", "category": "Developer Tools", "capabilities": ["Read", "Write"] }
+}

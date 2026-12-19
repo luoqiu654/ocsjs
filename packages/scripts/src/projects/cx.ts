@@ -24,6 +24,7 @@ import {
 	commonWork,
 	createCommonAnswerer,
 	extractTextWithImages,
+	fetchAgentControlState,
 	getEffectiveStudyScope,
 	isAgentAnswerEnabled,
 	isAgentStudyPaused,
@@ -151,7 +152,11 @@ export function isChapterAllowedByScope(
 		if (prefix) {
 			const prefixMatched = chapter.title.trim().startsWith(prefix);
 			const prefixNum = extractMajorChapterNumber(prefix);
-			if (!prefixMatched && !(prefixNum !== undefined && chapter.majorChapter === prefixNum)) {
+			if (
+				/^\d+(?:\.\d+)+$/.test(prefix)
+					? !new RegExp('^' + prefix.replace(/\./g, '\\.') + '(?!\\d)').test(chapter.title.trim())
+					: !prefixMatched && !(prefixNum !== undefined && chapter.majorChapter === prefixNum)
+			) {
 				return false;
 			}
 		}
@@ -890,10 +895,16 @@ export const CXProject = Project.create({
 				}
 
 				// 寻找需要运行的任务
+				const agentControl = await fetchAgentControlState();
+				if (isAgentAnswerEnabled() && !agentControl) return;
 				if (isAgentStudyPaused()) {
 					return;
 				}
-				if (CXProject.scripts.study.cfg.autoJumpToUnFinishJob) {
+				if (
+					CXProject.scripts.study.cfg.autoJumpToUnFinishJob &&
+					!agentControl?.scope?.current_section_only &&
+					!resolveEffectiveCxScope()?.current_section_only
+				) {
 					const activeScope = resolveEffectiveCxScope();
 					// 过滤掉已完成的章节与超出边界范围的章节
 					chapters = chapters.filter(
@@ -1837,8 +1848,7 @@ const CXAnalyses = {
 		const topGroups = doc ? $qsa(doc, '.posCatalog_first, .catalog_level > ul > li, #coursetree > ul > li') : [];
 		return (doc ? $qsa(doc, '[onclick^="getTeacherAjax"]') : []).map((el) => {
 			const htmlEl = el as HTMLElement;
-			const titleEl =
-				htmlEl.querySelector<HTMLElement>('.posCatalog_name, .chapterText, .catalog_name') || htmlEl;
+			const titleEl = htmlEl.querySelector<HTMLElement>('.posCatalog_name, .chapterText, .catalog_name') || htmlEl;
 			const title = (titleEl.innerText || titleEl.textContent || htmlEl.getAttribute('title') || '').trim();
 			let domGroupIndex: number | undefined;
 			if (topGroups.length > 0) {
@@ -2032,12 +2042,18 @@ function isAttachmentCompletedOnPlatform(frame?: HTMLIFrameElement, attachment?:
  */
 export async function study(opts: typeof CXProject.scripts.study.cfg) {
 	await $.sleep(3000);
+	if (isAgentAnswerEnabled() && !(await fetchAgentControlState())) return;
 
 	if (isAgentStudyPaused()) {
 		$console.info('已收到暂停指令，停止当前页面任务点运行。');
 		return;
 	}
 
+	const startUrl = location.href;
+	const originalFrame = window.frameElement;
+	const isCurrent = () =>
+		location.href === startUrl &&
+		(!originalFrame || (originalFrame.isConnected && window.frameElement === originalFrame));
 	const searchedJobs: Job[] = [];
 	const failedJobs: Array<{ jobName: string; error: string }> = [];
 
@@ -2052,7 +2068,9 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 		() => {
 			searching = false;
 		},
-		opts.jobSearchTimeOut ? parseInt(opts.jobSearchTimeOut.toFixed(0)) * 1000 : Math.min(wait_timeout, 10) * 1000
+		opts.jobSearchTimeOut
+			? parseInt(opts.jobSearchTimeOut.toFixed(0)) * 1000
+			: (isAgentAnswerEnabled() ? Math.max(15, Math.min(wait_timeout, 45)) : Math.min(wait_timeout, 10)) * 1000
 	);
 
 	/**
@@ -2060,19 +2078,22 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 	 * 如果10秒内既没有任务点，也暂停了搜索，则当前则没有任务点
 	 */
 	const runJobs = async () => {
-		if (isAgentStudyPaused()) {
+		if (isAgentStudyPaused() || !isCurrent()) {
 			$console.info('已收到暂停指令，中断后续任务点。');
 			return;
 		}
 		const job = searchJob(opts, searchedJobs);
 		// 如果存在任务点
 		if (job && job.func) {
+			if (isAgentAnswerEnabled() && (!(await fetchAgentControlState()) || isAgentStudyPaused() || !isCurrent())) {
+				failedJobs.push({ jobName: job.mid || 'unknown', error: 'Control unavailable or paused' });
+				return;
+			}
 			try {
 				await job.func();
 			} catch (e) {
 				const errText = e instanceof Error ? e.message : String(e);
-				const jobName =
-					job.attachment?.property?.name || job.attachment?.property?.title || job.mid || '未知任务点';
+				const jobName = job.attachment?.property?.name || job.attachment?.property?.title || job.mid || '未知任务点';
 				failedJobs.push({ jobName, error: errText });
 				$console.error('任务点执行失败（不视为完成）:', jobName, errText);
 				void reportAgentRuntimeState({
@@ -2101,13 +2122,17 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 
 	await runJobs();
 
-	if (isAgentStudyPaused()) {
+	if (!isCurrent() || isAgentStudyPaused()) {
 		const pauseMsg = '学习已暂停，停止后续自动跳转。';
 		$message.info({ content: pauseMsg });
 		$console.info(pauseMsg);
 		return;
 	}
 
+	if (isAgentAnswerEnabled() && !searchedJobs.length && !CXAnalyses.isCurrentChapterFinished()) {
+		await reportAgentRuntimeState({ study_halted_reason: 'no_loaded_jobs', review_required: true });
+		return;
+	}
 	if (failedJobs.length > 0) {
 		const failSummary = failedJobs.map((j) => `${j.jobName}: ${j.error}`).join('；');
 		const failMsg = `存在未完成或加载失败的任务点，已停止自动跳转以待恢复：${failSummary}`;
@@ -2137,8 +2162,9 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 		return;
 	}
 
+	if (isAgentAnswerEnabled() && (!(await fetchAgentControlState()) || isAgentStudyPaused() || !isCurrent())) return;
 	const activeScope = resolveEffectiveCxScope();
-	if (activeScope?.current_section_only && CXAnalyses.isInFinalTab()) {
+	if (activeScope?.current_section_only) {
 		const scopeMsg = '当前小节任务点已完成，已按 current_section_only 边界停止。';
 		$message.success({ content: scopeMsg, duration: 0 });
 		$console.info(scopeMsg);
@@ -2188,7 +2214,7 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 	if (CXAnalyses.isInFinalChapter() && CXAnalyses.isInFinalTab()) {
 		let content = '';
 
-		if (opts.backToFirstWhenFinish) {
+		if (opts.backToFirstWhenFinish && !isAgentAnswerEnabled() && !activeScope) {
 			content = '已经抵达最后一个章节，10秒后返回第一个章节重新开始。';
 			setTimeout(() => {
 				if (top?.document) {
@@ -2221,6 +2247,14 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 		return;
 	}
 
+	if (
+		isAgentAnswerEnabled() &&
+		(!(await fetchAgentControlState()) ||
+			isAgentStudyPaused() ||
+			!isCurrent() ||
+			JSON.stringify(activeScope) !== JSON.stringify(resolveEffectiveCxScope()))
+	)
+		return;
 	// 智能模式，并且当前已经完成全部小节，则自动跳章节
 	if (
 		CXProject.scripts.study.cfg.mode === 'job' &&
@@ -2238,10 +2272,9 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 			return index > currentIndex && info.unFinishCount > 0 && isChapterAllowedByScope(info, activeScope);
 		});
 
+		if (currentIndex < 0 && isAgentAnswerEnabled()) throw Error('Active chapter unavailable');
 		if (!next_chapter) {
-			const content = activeScope
-				? '指定章节范围内任务点已完成，已按边界停止！'
-				: '全部任务点已完成！';
+			const content = activeScope ? '指定章节范围内任务点已完成，已按边界停止！' : '全部任务点已完成！';
 			$modal.alert({ content: content });
 			CommonProject.scripts.settings.methods.notificationBySetting(content, {
 				duration: 0,
@@ -2289,6 +2322,11 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 		CXAnalyses.scrollToActiveChapter();
 		// 等待跳转动画完成
 		await $.sleep(200);
+		if (
+			isAgentAnswerEnabled() &&
+			(!(await fetchAgentControlState()) || isAgentStudyPaused() || resolveEffectiveCxScope()?.current_section_only)
+		)
+			return;
 
 		/**
 		 * count, chapterId, courseId, clazzid, knowledgestr, checkType
@@ -2433,7 +2471,7 @@ function searchJob(opts: typeof CXProject.scripts.study.cfg, searchedJobs: Job[]
 								(work_type === 'not-job' && CommonProject.scripts.settings.cfg['work-when-no-job'])
 							) {
 								const workOptions = CommonProject.scripts.settings.methods.getWorkOptions();
-								if (workOptions.answererWrappers === undefined || workOptions.answererWrappers.length === 0) {
+								if (!isAgentAnswerEnabled() && !workOptions.answererWrappers?.length) {
 									answerWrapperEmptyWarning(0);
 								} else {
 									func = () => {
@@ -2587,8 +2625,7 @@ const JobRunner = {
 			const quizType: 'single' | 'multiple' | 'judgement' = hasCheckbox
 				? 'multiple'
 				: /判断/.test(titleRes.text) ||
-				  (optTexts.length === 2 &&
-						optTexts.every((t) => /^(正确|错误|对|错|true|false|√|×)$/i.test(t)))
+				  (optTexts.length === 2 && optTexts.every((t) => /^(正确|错误|对|错|true|false|√|×)$/i.test(t)))
 				? 'judgement'
 				: 'single';
 
@@ -2625,8 +2662,11 @@ const JobRunner = {
 					.filter(Boolean)
 			})[quizType];
 
+			if (!(await fetchAgentControlState()) || isAgentStudyPaused()) return false;
+			const expectedVideo = new Set<HTMLElement>();
 			const resolved = await resolver(searchInfos, optLabels, (type, _answer, option) => {
 				if (type === 'single' || type === 'multiple' || type === 'judgement') {
+					expectedVideo.add(option);
 					const input = option.querySelector<HTMLInputElement>('input');
 					if (input && !input.checked) {
 						option.click();
@@ -2635,9 +2675,14 @@ const JobRunner = {
 					}
 				}
 			});
-			if (!resolved?.finish) {
+			if (
+				!resolved?.finish ||
+				!expectedVideo.size ||
+				!optLabels.every((el) => el.querySelector<HTMLInputElement>('input')?.checked === expectedVideo.has(el))
+			) {
 				return false;
 			}
+			if (!(await fetchAgentControlState()) || isAgentStudyPaused()) return false;
 			doc.querySelector<HTMLElement>('#videoquiz-submit')?.click();
 			await $.sleep(2500);
 			const remainingSubmit = doc.querySelector<HTMLElement>('#videoquiz-submit');
@@ -2649,8 +2694,8 @@ const JobRunner = {
 			const loop = async () => {
 				while (!mediaSettled) {
 					const submitBtn = doc.querySelector<HTMLElement>('#videoquiz-submit');
-					if (submitBtn && submitBtn.offsetParent !== null) {
-						if (setting.videoQuizStrategy === 'random') {
+					if (!isAgentStudyPaused() && submitBtn && submitBtn.offsetParent !== null) {
+						if (!isAgentAnswerEnabled() && setting.videoQuizStrategy === 'random') {
 							const list = Array.from(doc.querySelectorAll<HTMLElement>('.ans-videoquiz-opt label'));
 							const answer = list[Math.floor(Math.random() * list.length)];
 							answer?.click();
@@ -2820,7 +2865,13 @@ const JobRunner = {
 			$console.log('视频开始播放');
 			media.volume = volume;
 
-			if (shouldResetMediaCurrentTime({ restudy: setting.restudy, currentTime: media.currentTime, duration: media.duration })) {
+			if (
+				shouldResetMediaCurrentTime({
+					restudy: setting.restudy,
+					currentTime: media.currentTime,
+					duration: media.duration
+				})
+			) {
 				media.currentTime = 0;
 			}
 
@@ -2874,7 +2925,14 @@ const JobRunner = {
 			answerSeparators
 		}: CommonWorkOptions
 	) {
-		if (answererWrappers === undefined || answererWrappers.length === 0) {
+		const checks: Array<() => boolean> = [];
+		const originalDocument = frame.contentDocument;
+		const canRun = async () =>
+			(!isAgentAnswerEnabled() || (!!(await fetchAgentControlState()) && !isAgentStudyPaused())) &&
+			frame.isConnected &&
+			!!originalDocument &&
+			originalDocument === frame.contentDocument;
+		if (!isAgentAnswerEnabled() && !answererWrappers?.length) {
 			return answerWrapperEmptyWarning(0);
 		}
 
@@ -2891,10 +2949,11 @@ const JobRunner = {
 		const { TiMu } = domSearchAll({ TiMu: '.TiMu' }, frameWindow!.document);
 
 		// 最大化面板
-		CORSUtils.panelNormal();
+		if (!isAgentAnswerEnabled()) CORSUtils.panelNormal();
+		else CORSUtils.panelMinimize();
 		CommonProject.scripts.workResults.methods.init();
 		// 固定显示答题结果面板
-		CORSUtils.pinWorkPanel();
+		if (!isAgentAnswerEnabled()) CORSUtils.pinWorkPanel();
 
 		const chapterTestTaskQuestionTitleTransform = (
 			titles: (HTMLElement | undefined)[]
@@ -2986,26 +3045,37 @@ const JobRunner = {
 				if (type && (type === 'completion' || type === 'multiple' || type === 'judgement' || type === 'single')) {
 					const resolver = createDefaultQuestionResolver(ctx, (o) => extractTextWithImages(o).text)[type];
 
-					const handler: DefaultWork<any>['handler'] = (type, answer, option, ctx) => {
+					const selected = (el: HTMLElement) => {
+						const row = el.closest('li') || el.parentElement;
+						return (
+							row?.querySelector<HTMLInputElement>('input[type=radio],input[type=checkbox]')?.checked ??
+							(row?.getAttribute('aria-checked') === 'true' || !!row?.querySelector('[aria-checked=true]'))
+						);
+					};
+					const wanted = new Set<HTMLElement>();
+					const fields: Array<() => boolean> = [];
+					const handler: DefaultWork<any>['handler'] = async (type, answer, option, ctx) => {
+						if (!option?.isConnected || !(await canRun())) throw Error('Inactive chapter');
 						if (type === 'judgement' || type === 'single' || type === 'multiple') {
-							// 检查是否已经选择
-							const checked =
-								option?.parentElement?.querySelector('label input')?.getAttribute('checked') === 'checked' ||
-								// 适配2023/9月最新版本
-								option?.parentElement?.getAttribute('aria-checked') === 'true';
-							if (checked) {
-								// 跳过
-							} else {
-								option?.click();
+							wanted.add(option);
+							if (!selected(option)) {
+								const row = option.closest('li') || option.parentElement;
+								(row?.querySelector<HTMLElement>('a,label') || option).click();
 							}
 						} else if (type === 'completion' && answer.trim()) {
 							const text = option?.parentElement?.querySelector('textarea');
 							const textareaFrame = option?.parentElement?.querySelector('iframe');
 							if (text) {
 								text.value = answer;
+								text.dispatchEvent(new Event('input', { bubbles: true }));
+								text.dispatchEvent(new Event('change', { bubbles: true }));
+								fields.push(() => text.isConnected && text.value === answer);
 							}
 							if (textareaFrame?.contentDocument) {
-								textareaFrame.contentDocument.body.innerHTML = answer;
+								textareaFrame.contentDocument.body.textContent = answer;
+								fields.push(
+									() => textareaFrame.isConnected && textareaFrame.contentDocument?.body.textContent === answer
+								);
 							}
 							if (option?.parentElement?.parentElement) {
 								/** 如果存在保存按钮则点击 */
@@ -3014,7 +3084,18 @@ const JobRunner = {
 						}
 					};
 
-					return await resolver(searchInfos, elements.options as HTMLElement[], handler);
+					const result = await resolver(searchInfos, elements.options as HTMLElement[], handler);
+					if (isAgentAnswerEnabled() && result.finish) {
+						await $.sleep(200);
+						const matches = () =>
+							type === 'completion'
+								? fields.length >= elements.options.length && fields.every((f) => f())
+								: wanted.size > 0 &&
+								  elements.options.every((o) => !!o && o.isConnected && selected(o) === wanted.has(o));
+						checks.push(matches);
+						if (!matches()) return { finish: false };
+					}
+					return result;
 				}
 				// 连线题自定义处理
 				else if (type && type === 'line') {
@@ -3095,7 +3176,7 @@ const JobRunner = {
 				);
 
 				// 没有完成时随机作答
-				if (curr.result?.finish === false && curr.resolved === true) {
+				if (!isAgentAnswerEnabled() && curr.result?.finish === false && curr.resolved === true) {
 					const options = curr.ctx?.elements?.options || [];
 
 					const typeInput = curr.ctx?.elements?.type[0] as HTMLInputElement | undefined;
@@ -3191,14 +3272,40 @@ const JobRunner = {
 
 				await $.sleep(3000);
 
+				if (!(await canRun())) throw Error('Inactive chapter');
+				if (
+					isAgentAnswerEnabled() &&
+					(results.length !== TiMu.length ||
+						!results.length ||
+						results.some((r) => !r.result?.finish) ||
+						checks.length !== results.length ||
+						!checks.every((check) => check()))
+				) {
+					await reportAgentRuntimeState({ review_required: true });
+					throw Error('Unverified paper: review required');
+				}
 				if (uploadable) {
 					// @ts-ignore 提交
 					frameWindow.btnBlueSubmit();
 
 					await $.sleep(3000);
 					/** 确定按钮 */
+					if (!(await canRun()) || !checks.every((check) => check())) throw Error('Selection changed');
 					// @ts-ignore 确定
 					frameWindow.submitCheckTimes();
+					if (isAgentAnswerEnabled()) {
+						for (let attempt = 0; attempt < 30; attempt++) {
+							await $.sleep(500);
+							if (
+								frame.contentDocument?.querySelector('.testTit_status_complete') ||
+								frame.closest('.ans-job-finished')
+							) {
+								await reportAgentRuntimeState({ platform_complete: true });
+								return;
+							}
+						}
+						throw Error('Submission unconfirmed');
+					}
 					// @ts-ignore 2024/4 更新后上方函数无法关闭弹窗，需要手动关闭确定弹窗
 					top.$('#workpop').hide();
 				} else {

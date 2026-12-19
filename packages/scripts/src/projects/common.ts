@@ -17,7 +17,6 @@ import {
 	OCS_AGENT_VIRTUAL_WRAPPER_NAME,
 	buildAnswererEnv,
 	createAnswererWrappersSignature,
-	fetchAgentControlState,
 	isAgentAnswerEnabled,
 	isAnswererWrappersSupportImageOptimize,
 	requestAgentAnswer,
@@ -1414,7 +1413,7 @@ export const CommonProject = Project.create({
 				) {
 					void sendAgentHeartbeat({ mounted: true });
 					window.setInterval(() => {
-						void fetchAgentControlState();
+						void sendAgentHeartbeat({ mounted: true });
 					}, 10000);
 				}
 
